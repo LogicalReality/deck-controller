@@ -11,6 +11,7 @@ Runs quietly as a systemd --user service on SteamOS:
 """
 import base64
 import glob
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 _UI_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -217,6 +219,16 @@ class XboxLinkManager:
         self._load_cached_cover()
         self.dim_timer: threading.Timer | None = None
         self.on_change_cb = None
+        self.gamepad_active = False
+        self.gamepad_stream_url = ""
+        self.gamepad_touch_host = ""
+        self.gamepad_touch_port = 17894
+        self.gamepad_stream_ver = 0
+        self.gamepad_touch_seq = 0
+        self.gamepad_last_seen = 0.0
+        self.brightness_pct = -1
+        self.brightness_ver = 0
+        self._touch_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     def _load_cached_cover(self):
         if not os.path.exists(COVER_PATH):
@@ -286,6 +298,10 @@ class XboxLinkManager:
                 "game_title": self.game_title,
                 "game_cover_ver": self.game_cover_ver,
                 "game_accent": self.game_accent,
+                "gamepad_active": self.gamepad_active,
+                "gamepad_stream_ver": self.gamepad_stream_ver,
+                "brightness_pct": self.brightness_pct,
+                "brightness_ver": self.brightness_ver,
                 "lang": detect_steam_lang(),
             }
 
@@ -310,8 +326,11 @@ class XboxLinkManager:
         self._cancel_dim_timer()
         self.screen_off = turn_off
         if turn_off:
-            full_off = not bool(self.cfg.get("aod_battery", True))
-            self.backlight.dim(full_off=full_off)
+            if self.gamepad_active:
+                self.backlight.restore()
+            else:
+                full_off = not bool(self.cfg.get("aod_battery", True))
+                self.backlight.dim(full_off=full_off)
         else:
             self.backlight.restore()
         self._notify()
@@ -478,9 +497,83 @@ class XboxLinkManager:
             self._save_cfg()
             if key == "auto_screen_off" and self.enabled:
                 self._send_locked({"cmd": "options", "screen_off": bool(val)})
-            if key == "aod_battery" and self.screen_off:
+            if key == "aod_battery" and self.screen_off and not self.gamepad_active:
                 self.backlight.dim(full_off=not bool(val))
         self._notify()
+
+    def set_gamepad_stream(self, stream_url: str, touch_host: str, touch_port: int = 17894):
+        changed = False
+        with self.lock:
+            self.gamepad_last_seen = time.monotonic()
+            was_active = self.gamepad_active
+            url_changed = stream_url != self.gamepad_stream_url
+            self.gamepad_active = True
+            self.gamepad_stream_url = stream_url
+            self.gamepad_touch_host = touch_host
+            self.gamepad_touch_port = int(touch_port)
+            if not was_active or url_changed:
+                changed = True
+                self.gamepad_stream_ver += 1
+                self.backlight.restore()
+                if self.enabled:
+                    self._send_locked({"cmd": "streaming", "active": True})
+                if self.state == "connected" and not self.screen_off:
+                    if self.dim_timer is not None:
+                        self._apply_screen_off(True)
+                    else:
+                        self._send_locked({"cmd": "screen"})
+        if changed:
+            self._notify()
+            log(f"GamePad stream active: {stream_url} (touch -> {touch_host}:{touch_port})")
+
+    def clear_gamepad_stream(self):
+        changed = False
+        with self.lock:
+            if self.gamepad_active or self.gamepad_stream_url:
+                changed = True
+                self.gamepad_active = False
+                self.gamepad_stream_url = ""
+                self.gamepad_touch_host = ""
+                self.gamepad_last_seen = 0.0
+                if self.enabled:
+                    self._send_locked({"cmd": "streaming", "active": False})
+                if self.state == "connected" and self.screen_off:
+                    full_off = not bool(self.cfg.get("aod_battery", True))
+                    self.backlight.dim(full_off=full_off)
+        if changed:
+            self._notify()
+            log("GamePad stream cleared.")
+
+    def check_gamepad_timeout(self, timeout_s: float = 10.0):
+        with self.lock:
+            expired = (
+                self.gamepad_active
+                and self.gamepad_last_seen > 0.0
+                and (time.monotonic() - self.gamepad_last_seen) > timeout_s
+            )
+        if expired:
+            log("GamePad stream heartbeat timed out (>10s); clearing stream.")
+            self.clear_gamepad_stream()
+
+    def send_gamepad_touch(self, action: str, x: float, y: float) -> bool:
+        code = {"down": 0, "move": 1, "up": 2}.get(action)
+        if code is None:
+            return False
+        nx = max(0.0, min(1.0, float(x)))
+        ny = max(0.0, min(1.0, float(y)))
+        with self.lock:
+            if not self.gamepad_active or not self.gamepad_touch_host:
+                return False
+            self.gamepad_touch_seq = (self.gamepad_touch_seq + 1) & 0xFFFFFFFF
+            seq = self.gamepad_touch_seq
+            host = self.gamepad_touch_host
+            port = self.gamepad_touch_port
+        pkt = struct.pack("<BIff", code, seq, nx, ny)
+        try:
+            self._touch_sock.sendto(pkt, (host, port))
+            return True
+        except OSError:
+            return False
 
     def forget_host(self, address: str):
         addr = (address or "").strip().upper()
@@ -608,8 +701,10 @@ class XboxLinkManager:
 
                     if self.state == "connected":
                         want_off = bool(ev.get("screen_off", False))
+                        if prev != "connected" and self.gamepad_active:
+                            self._send_locked({"cmd": "streaming", "active": True})
                         if want_off and not self.screen_off:
-                            if prev != "connected":
+                            if prev != "connected" and not self.gamepad_active:
                                 # Short 1.5s grace delay so user sees "Connected" then smoothly dims!
                                 self._cancel_dim_timer()
                                 def _do_dim():
@@ -621,11 +716,25 @@ class XboxLinkManager:
                                 self.dim_timer.start()
                             else:
                                 self._apply_screen_off(True)
+                        elif not want_off and prev != "connected" and self.gamepad_active:
+                            self._send_locked({"cmd": "screen"})
                         elif not want_off and self.screen_off:
                             self._apply_screen_off(False)
                     else:
                         if self.screen_off:
                             self._apply_screen_off(False)
+                self._notify()
+            elif kind == "brightness":
+                try:
+                    pct = max(0, min(100, int(ev.get("percent", 50))))
+                except (TypeError, ValueError):
+                    pct = 50
+                cur_hw = self.backlight._read()
+                if cur_hw is not None and cur_hw > 0:
+                    self.backlight.saved = cur_hw
+                with self.lock:
+                    self.brightness_pct = pct
+                    self.brightness_ver += 1
                 self._notify()
             elif kind == "error":
                 with self.lock:
@@ -1339,9 +1448,9 @@ QUICKACCESS_JS = r"""
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V15__) return "already";
+  if (window.__XBOX_LINK_BP_V17__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V15__ = true;
+  window.__XBOX_LINK_BP_V17__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -1352,7 +1461,7 @@ BIGPICTURE_JS = r"""
     "xl-aod-overlay", "xl-awake-pill", "xl-settings-card",
     "xl-aod-overlay-v2", "xl-awake-pill-v2", "xl-settings-card-v2",
     "xl-aod-overlay-v3", "xl-awake-pill-v3", "xl-bt-card-v3",
-    "xl-awake-pill-v4"
+    "xl-awake-pill-v4", "xl-gp-overlay-v16"
   ]) {
     const el = document.getElementById(oldId);
     if (el) el.remove();
@@ -1365,6 +1474,70 @@ BIGPICTURE_JS = r"""
     #xl-aod-overlay-v2, #xl-awake-pill-v2, #xl-settings-card-v2,
     #xl-aod-overlay-v3, #xl-awake-pill-v3, #xl-bt-card-v3,
     #xl-awake-pill-v4 { display: none !important; }
+    #xl-gp-overlay-v16 {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      background: #000;
+      touch-action: none;
+      cursor: none;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      user-select: none;
+    }
+    #xl-gp-overlay-v16.visible { display: flex; }
+    #xl-gp-video-v16 {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      pointer-events: none;
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+    #xl-gp-osd-v17 {
+      position: absolute;
+      top: 22px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: rgba(16, 20, 26, 0.84);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+      color: #eef4fa;
+      font-family: "Motiva Sans", system-ui, sans-serif;
+      font-size: 13px;
+      font-weight: 600;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.18s ease;
+      z-index: 5;
+    }
+    #xl-gp-osd-v17.visible { opacity: 1; }
+    #xl-gp-osd-track-v17 {
+      width: 140px;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.18);
+      overflow: hidden;
+    }
+    #xl-gp-osd-fill-v17 {
+      height: 100%;
+      width: 50%;
+      border-radius: 999px;
+      background: #1a9fff;
+    }
+    #xl-gp-osd-txt-v17 {
+      min-width: 34px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
     #xl-aod-overlay-v4 {
       position: fixed;
       inset: 0;
@@ -1935,6 +2108,143 @@ BIGPICTURE_JS = r"""
   overlay.addEventListener("pointerdown", () => post("/wake"));
   document.body.appendChild(overlay);
 
+  // Fullscreen Wii U GamePad Stream & Touch Overlay
+  const gpOverlay = document.createElement("div");
+  gpOverlay.id = "xl-gp-overlay-v16";
+  gpOverlay.innerHTML = `
+    <img id="xl-gp-video-v16" style="width:100%;height:100%;object-fit:contain;" draggable="false" alt="" />
+    <div id="xl-gp-osd-v17">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="4"></circle>
+        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+      </svg>
+      <div id="xl-gp-osd-track-v17"><div id="xl-gp-osd-fill-v17"></div></div>
+      <span id="xl-gp-osd-txt-v17">50%</span>
+    </div>
+  `;
+  const gpImg = gpOverlay.querySelector("#xl-gp-video-v16");
+  const gpOsd = gpOverlay.querySelector("#xl-gp-osd-v17");
+  const gpOsdFill = gpOverlay.querySelector("#xl-gp-osd-fill-v17");
+  const gpOsdTxt = gpOverlay.querySelector("#xl-gp-osd-txt-v17");
+  let gpVisible = false;
+  let gpLoadedVer = -1;
+  let gpRetryTimer = null;
+  let gpOsdTimer = null;
+  let gpLastBriVer = -1;
+  let gpActivePointerId = null;
+  let gpLastMoveTs = 0;
+  let gpMoveInFlight = false;
+  let gpLastCoords = null;
+
+  function showGpBrightnessOsd(pct) {
+    const p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    gpOsdFill.style.width = p + "%";
+    gpOsdTxt.textContent = p + "%";
+    gpOsd.classList.add("visible");
+    if (gpOsdTimer) clearTimeout(gpOsdTimer);
+    gpOsdTimer = setTimeout(() => {
+      gpOsdTimer = null;
+      gpOsd.classList.remove("visible");
+    }, 1500);
+  }
+
+  function loadGpStream(ver) {
+    if (gpRetryTimer) {
+      clearTimeout(gpRetryTimer);
+      gpRetryTimer = null;
+    }
+    gpLoadedVer = ver;
+    gpImg.src = API + "/gamepad/stream.mjpg?v=" + encodeURIComponent(String(ver)) + "&t=" + Date.now();
+  }
+
+  gpImg.onerror = () => {
+    if (!gpVisible) return;
+    if (gpRetryTimer) clearTimeout(gpRetryTimer);
+    gpRetryTimer = setTimeout(() => {
+      gpRetryTimer = null;
+      if (!gpVisible) return;
+      loadGpStream(Number(curState.gamepad_stream_ver || 0));
+    }, 1000);
+  };
+
+  function computeGpNormCoords(e) {
+    const rect = gpImg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const nw = gpImg.naturalWidth || 854;
+    const nh = gpImg.naturalHeight || 480;
+    if (nw <= 0 || nh <= 0) return null;
+    const elemAspect = rect.width / rect.height;
+    const imgAspect = nw / nh;
+    let drawW, drawH, offsetX, offsetY;
+    if (elemAspect > imgAspect) {
+      drawH = rect.height;
+      drawW = drawH * imgAspect;
+      offsetX = (rect.width - drawW) * 0.5;
+      offsetY = 0;
+    } else {
+      drawW = rect.width;
+      drawH = drawW / imgAspect;
+      offsetX = 0;
+      offsetY = (rect.height - drawH) * 0.5;
+    }
+    const nx = (e.clientX - rect.left - offsetX) / drawW;
+    const ny = (e.clientY - rect.top - offsetY) / drawH;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
+    return { x: nx, y: ny };
+  }
+
+  function sendGpTouch(action, pt) {
+    return fetch(API + "/gamepad/touch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, x: pt.x, y: pt.y }),
+    }).catch(() => {});
+  }
+
+  gpOverlay.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (gpActivePointerId !== null) return;
+    const pt = computeGpNormCoords(e);
+    if (!pt) return;
+    gpActivePointerId = e.pointerId;
+    gpLastCoords = pt;
+    gpLastMoveTs = performance.now();
+    try { gpOverlay.setPointerCapture(e.pointerId); } catch (err) {}
+    sendGpTouch("down", pt);
+  });
+
+  gpOverlay.addEventListener("pointermove", (e) => {
+    if (gpActivePointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const now = performance.now();
+    if (gpMoveInFlight || (now - gpLastMoveTs) < 16) return;
+    const pt = computeGpNormCoords(e);
+    if (!pt) return;
+    gpLastCoords = pt;
+    gpLastMoveTs = now;
+    gpMoveInFlight = true;
+    sendGpTouch("move", pt).finally(() => {
+      gpMoveInFlight = false;
+    });
+  });
+
+  function handleGpPointerUp(e) {
+    if (gpActivePointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    gpActivePointerId = null;
+    try { gpOverlay.releasePointerCapture(e.pointerId); } catch (err) {}
+    const pt = computeGpNormCoords(e) || gpLastCoords;
+    gpLastCoords = null;
+    if (pt) sendGpTouch("up", pt);
+  }
+
+  gpOverlay.addEventListener("pointerup", handleGpPointerUp);
+  gpOverlay.addEventListener("pointercancel", handleGpPointerUp);
+  document.body.appendChild(gpOverlay);
+
   // Native SteamOS Connect / Pair Modal
   const modalBackdrop = document.createElement("div");
   modalBackdrop.id = "xl-modal-v10";
@@ -2496,9 +2806,51 @@ BIGPICTURE_JS = r"""
     tryMountBluetoothSettings();
     syncModal(st, s);
 
-    // 2. Update Fullscreen Dimmed AOD Overlay
-    overlay.classList.toggle("visible", dimmed);
-    if (!dimmed) return;
+    // 2. Update Fullscreen Wii U GamePad Overlay & Dimmed AOD Overlay
+    const briVer = Number(st.brightness_ver || 0);
+    if (gpLastBriVer === -1) gpLastBriVer = briVer;
+    const showGamepad = on && !!st.gamepad_active && !!st.screen_off && !st.modal_open;
+    if (showGamepad) {
+      if (!gpVisible) closeSideMenusBP();
+      gpOverlay.classList.add("visible");
+      const ver = Number(st.gamepad_stream_ver || 0);
+      if (!gpVisible || gpLoadedVer !== ver) {
+        gpVisible = true;
+        loadGpStream(ver);
+      }
+      if (briVer > 0 && briVer !== gpLastBriVer) {
+        gpLastBriVer = briVer;
+        showGpBrightnessOsd(st.brightness_pct);
+      }
+    } else {
+      gpLastBriVer = briVer;
+      if (gpOsdTimer) {
+        clearTimeout(gpOsdTimer);
+        gpOsdTimer = null;
+      }
+      gpOsd.classList.remove("visible");
+      if (gpActivePointerId !== null) {
+        gpActivePointerId = null;
+        const pt = gpLastCoords;
+        gpLastCoords = null;
+        if (pt) sendGpTouch("up", pt);
+      }
+      if (gpVisible || gpLoadedVer !== -1 || gpImg.getAttribute("src")) {
+        gpVisible = false;
+        gpLoadedVer = -1;
+        if (gpRetryTimer) {
+          clearTimeout(gpRetryTimer);
+          gpRetryTimer = null;
+        }
+        gpImg.src = "";
+        gpImg.removeAttribute("src");
+        gpOverlay.classList.remove("visible");
+      }
+    }
+
+    const showAod = dimmed && !showGamepad;
+    overlay.classList.toggle("visible", showAod);
+    if (!showAod) return;
 
     const showBattery = !!st.aod_battery;
     const ringWrap = overlay.querySelector("#xl-aod-ring-wrap-v4");
@@ -2582,14 +2934,24 @@ BIGPICTURE_JS = r"""
     window.removeEventListener("keydown", onModalKeyDown, true);
     detachModalInput();
     unmountBtNav();
+    if (gpRetryTimer) {
+      clearTimeout(gpRetryTimer);
+      gpRetryTimer = null;
+    }
+    if (gpOsdTimer) {
+      clearTimeout(gpOsdTimer);
+      gpOsdTimer = null;
+    }
+    gpImg.src = "";
+    gpOverlay.remove();
     modalBackdrop.remove();
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V15__;
+    delete window.__XBOX_LINK_BP_V17__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v15";
+  return "installed_bp_v17";
 })()
 """
 
@@ -2627,19 +2989,19 @@ class CefBridge:
         ws = t.get("webSocketDebuggerUrl")
         if title.startswith("QuickAccess"):
             role = "qa"
-        elif title in ("Steam Big Picture Mode", "SP"):
+        elif title in ("Steam Big Picture Mode", "SP") or "Big Picture" in title:
             role = "bp"
         elif (
             t.get("type") == "page"
             and ws
-            and ("steamloopback.host" in url or url == "about:blank")
+            and ("steamloopback.host" in url or url.startswith("about:blank"))
             and not title.startswith(("SharedJSContext", "MainMenu", "notificationtoasts"))
         ):
             try:
                 wname = str(cdp_eval(ws, "window.name || ''") or "")
             except Exception:
                 return "ignore"
-            if wname == "SP":
+            if wname == "SP" or wname.startswith("SP_"):
                 role = "bp"
             elif wname.startswith("QuickAccess"):
                 role = "qa"
@@ -2679,9 +3041,9 @@ class CefBridge:
                     cdp_eval(ws, f"window.__xlUpdateQA && window.__xlUpdateQA({st_json})")
                 elif role == "bp":
                     if tid not in self.injected_ids:
-                        cdp_eval(ws, BIGPICTURE_JS)
+                        res = cdp_eval(ws, BIGPICTURE_JS)
                         self.injected_ids.add(tid)
-                        log(f"Injected Deck Controller Settings/AOD overlay into {title}")
+                        log(f"Injected Deck Controller Settings/AOD overlay into {title} ({res})")
                     cdp_eval(ws, f"window.__xlUpdateBP && window.__xlUpdateBP({st_json})")
             except Exception:
                 # Target reloaded or closed; drop from cache so next scan re-injects cleanly
@@ -2696,6 +3058,7 @@ class CefBridge:
             # Wake immediately on state change, or every 5s to keep battery/injection fresh
             woke = self.push_ev.wait(timeout=5.0)
             self.push_ev.clear()
+            self.mgr.check_gamepad_timeout(10.0)
             cur_batt = read_battery()
             batt_changed = cur_batt != self.last_batt
             self.last_batt = cur_batt
@@ -2725,6 +3088,82 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
             if body:
                 self.wfile.write(body)
 
+        def _proxy_gamepad_stream(self):
+            with mgr.lock:
+                active = mgr.gamepad_active
+                stream_url = mgr.gamepad_stream_url
+            if not active or not stream_url:
+                self._reply(404)
+                return
+
+            parsed = urllib.parse.urlparse(stream_url)
+            if parsed.scheme != "http" or not parsed.hostname:
+                self._reply(400)
+                return
+            host = parsed.hostname
+            port = parsed.port or 80
+            target_path = parsed.path or "/"
+            if parsed.query:
+                target_path += "?" + parsed.query
+
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+            conn = None
+            headers_sent = False
+            try:
+                conn = http.client.HTTPConnection(host, port, timeout=5.0)
+                conn.connect()
+                if conn.sock is not None:
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                conn.request("GET", target_path)
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    self._reply(502)
+                    return
+
+                ctype = resp.getheader("Content-Type") or "multipart/x-mixed-replace; boundary=frame"
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Content-Type", ctype)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                headers_sent = True
+
+                while mgr.gamepad_active:
+                    chunk = resp.read1(32768)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                TimeoutError,
+                socket.timeout,
+                OSError,
+                http.client.HTTPException,
+            ):
+                if not headers_sent:
+                    try:
+                        self._reply(502)
+                    except OSError:
+                        pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
         def do_OPTIONS(self):
             self._reply(204)
 
@@ -2734,6 +3173,8 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 self._reply(200, b"ok")
             elif path == "/state":
                 self._reply(200, json.dumps(mgr.snapshot()).encode(), "application/json")
+            elif path == "/gamepad/stream.mjpg":
+                self._proxy_gamepad_stream()
             elif path == "/cover.jpg":
                 if os.path.exists(COVER_PATH):
                     try:
@@ -2764,6 +3205,36 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
             elif path == "/clear":
                 mgr.set_cover("", None)
                 self._reply(200, b"cleared")
+            elif path == "/gamepad/start":
+                try:
+                    d = json.loads(raw.decode())
+                    stream_url = str(d.get("stream_url", "")).strip()
+                    touch_port = int(d.get("touch_port", 17894))
+                    parsed = urllib.parse.urlparse(stream_url)
+                    if parsed.scheme != "http" or not parsed.netloc:
+                        self._reply(400)
+                        return
+                    touch_host = parsed.hostname or self.client_address[0]
+                    mgr.set_gamepad_stream(stream_url, touch_host, touch_port)
+                    self._reply(200, b"ok")
+                except Exception:
+                    self._reply(400)
+            elif path == "/gamepad/stop":
+                mgr.clear_gamepad_stream()
+                self._reply(200, b"ok")
+            elif path == "/gamepad/touch":
+                try:
+                    d = json.loads(raw.decode())
+                    action = str(d.get("action", "")).strip().lower()
+                    x = float(d.get("x", 0.0))
+                    y = float(d.get("y", 0.0))
+                    if action not in ("down", "move", "up"):
+                        self._reply(400)
+                        return
+                    mgr.send_gamepad_touch(action, x, y)
+                    self._reply(200, b"ok")
+                except Exception:
+                    self._reply(400)
             elif path == "/start":
                 threading.Thread(target=mgr.start, kwargs={"pair": False}, daemon=True).start()
                 self._reply(200, b"starting")
@@ -2831,6 +3302,7 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 self._reply(404)
 
     ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.daemon_threads = True
     srv = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True, name="xbox-link-http").start()
     return srv
@@ -2845,6 +3317,7 @@ def main():
 
     def _sig(*_):
         log("Shutting down Xbox Link service...")
+        mgr.clear_gamepad_stream()
         bridge.stop()
         mgr.stop()
         try:
@@ -2860,6 +3333,7 @@ def main():
     try:
         bridge.run()
     finally:
+        mgr.clear_gamepad_stream()
         mgr.stop()
 
 

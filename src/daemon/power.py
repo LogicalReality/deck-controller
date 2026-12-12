@@ -113,6 +113,86 @@ def enable_power_save():
     log.info("low-latency power-save active: TDP=4W, GPU=low(200MHz), CPU=2.4GHz/boost=0/EPP=balance_power")
 
 
+STREAMING_TDP_UW = 8_000_000  # 8 W APU PPT cap for smooth CEF MJPEG decoding without frame drops
+
+
+def set_streaming_mode(active: bool):
+    """Switch between GamePad streaming performance profile and controller power-save profile."""
+    cap_path = _find_amdgpu_power_cap()
+    gpu_path = _find_gpu_perf_level()
+
+    if active:
+        if gpu_path and os.path.exists(gpu_path):
+            _write(gpu_path, "auto")
+        if cap_path and os.path.exists(cap_path):
+            _write(cap_path, str(STREAMING_TDP_UW))
+        try:
+            subprocess.run(["iw", "dev", "wlan0", "set", "power_save", "off"], capture_output=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        log.info("streaming power profile active: TDP=8W, GPU=auto, Wi-Fi power_save=off")
+    else:
+        if gpu_path and os.path.exists(gpu_path):
+            _write(gpu_path, "low")
+        if cap_path and os.path.exists(cap_path):
+            _write(cap_path, str(TARGET_TDP_UW))
+        try:
+            subprocess.run(["iw", "dev", "wlan0", "set", "power_save", "on"], capture_output=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        log.info("streaming power profile disabled: restored TDP=4W, GPU=low, Wi-Fi power_save=on")
+
+
+def _find_backlight() -> tuple[str, int] | None:
+    for path in sorted(glob.glob("/sys/class/backlight/*/brightness")):
+        max_path = os.path.join(os.path.dirname(path), "max_brightness")
+        raw_max = _read(max_path)
+        max_val = int(raw_max) if (raw_max and raw_max.isdigit() and int(raw_max) > 0) else 65535
+        return path, max_val
+    return None
+
+
+def step_brightness(step_percent: int = 5) -> int | None:
+    """Step panel backlight in clean multiples of |step_percent| (clamped to 5%..100%)."""
+    bl = _find_backlight()
+    if bl is None or step_percent == 0:
+        return None
+    path, max_val = bl
+    raw_cur = _read(path)
+    if raw_cur is None or not raw_cur.isdigit():
+        return None
+    cur_pct = int(round(int(raw_cur) * 100.0 / max_val))
+    step = abs(int(step_percent))
+    if step_percent > 0:
+        next_pct = min(100, ((cur_pct // step) + 1) * step)
+    else:
+        next_pct = max(step, ((cur_pct - 1) // step) * step)
+    new_val = max(1, min(max_val, int(round(next_pct * max_val / 100.0))))
+    if new_val != int(raw_cur):
+        _write(path, str(new_val))
+    return next_pct
+
+
+def adjust_brightness(delta_fraction: float) -> int | None:
+    """Adjust panel backlight by delta_fraction (-1.0..+1.0) and return new percent (2..100)."""
+    bl = _find_backlight()
+    if bl is None:
+        return None
+    path, max_val = bl
+    raw_cur = _read(path)
+    if raw_cur is None or not raw_cur.isdigit():
+        return None
+    cur = int(raw_cur)
+    min_val = max(1, int(round(max_val * 0.02)))
+    step = int(round(delta_fraction * max_val))
+    if step == 0 and delta_fraction != 0.0:
+        step = 1 if delta_fraction > 0 else -1
+    new_val = max(min_val, min(max_val, cur + step))
+    if new_val != cur:
+        _write(path, str(new_val))
+    return max(1, min(100, int(round(new_val * 100.0 / max_val))))
+
+
 def restore_power_save():
     """Restore every saved hardware power setting back to normal SteamOS defaults."""
     if not os.path.exists(STATE_FILE):

@@ -1,0 +1,362 @@
+"""Windows Graphics Capture (WGC) + Win32 touch injection backend for Cemu GamePad."""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import os
+import threading
+import time
+from typing import Callable
+
+from .base import GamePadBackend, WindowTarget
+
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+MK_LBUTTON = 0x0001
+
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+
+TARGET_WIDTH = 854
+TARGET_HEIGHT = 480
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_long),
+        ("y", ctypes.c_long),
+    ]
+
+
+def _enable_dpi_awareness() -> None:
+    """Ensure physical pixel coordinates on >100% DPI displays."""
+    try:
+        shcore = ctypes.windll.shcore
+        shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+class WindowsWgcBackend(GamePadBackend):
+    """Captures Cemu's GamePad window via Windows Graphics Capture and injects Win32 touches."""
+
+    def __init__(self, fallback_cursor: bool = False):
+        _enable_dpi_awareness()
+        self.fallback_cursor = bool(fallback_cursor)
+        self._user32 = ctypes.windll.user32
+        self._kernel32 = ctypes.windll.kernel32
+        self._dwmapi = getattr(ctypes.windll, "dwmapi", None)
+
+    def _get_process_basename(self, hwnd: int) -> str:
+        pid = wintypes.DWORD(0)
+        self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        hproc = self._kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if self._kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+            return ""
+        finally:
+            self._kernel32.CloseHandle(hproc)
+
+    def _get_window_title(self, hwnd: int) -> str:
+        length = self._user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        self._user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value
+
+    def find_window(self, title_hint: str | None = None) -> WindowTarget | None:
+        matches_cemu: list[WindowTarget] = []
+        matches_any: list[WindowTarget] = []
+        needle = title_hint.lower() if title_hint else "gamepad"
+
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _callback(hwnd: int, _lparam: int) -> bool:
+            if not self._user32.IsWindowVisible(hwnd):
+                return True
+            if self._user32.IsIconic(hwnd):
+                return True
+            title = self._get_window_title(hwnd)
+            if not title or needle not in title.lower():
+                return True
+            proc_name = self._get_process_basename(hwnd)
+            if proc_name == "cemu.exe":
+                matches_cemu.append(WindowTarget(handle=int(hwnd), title=title))
+            elif title_hint:
+                matches_any.append(WindowTarget(handle=int(hwnd), title=title))
+            return True
+
+        self._user32.EnumWindows(enum_proc_t(_callback), 0)
+        if matches_cemu:
+            return matches_cemu[0]
+        if matches_any:
+            return matches_any[0]
+        return None
+
+    def _get_client_crop_ratios(self, hwnd: int, frame_w: int, frame_h: int) -> tuple[int, int, int, int] | None:
+        """Compute (x0, y0, x1, y1) pixel crop for the client area inside the WGC frame."""
+        win_rect = _RECT()
+        got_dwm = False
+        if self._dwmapi is not None:
+            try:
+                hr = self._dwmapi.DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    ctypes.byref(win_rect),
+                    ctypes.sizeof(win_rect),
+                )
+                got_dwm = (hr == 0)
+            except Exception:
+                got_dwm = False
+        if not got_dwm:
+            if not self._user32.GetWindowRect(hwnd, ctypes.byref(win_rect)):
+                return None
+
+        cli_rect = _RECT()
+        if not self._user32.GetClientRect(hwnd, ctypes.byref(cli_rect)):
+            return None
+        cw = cli_rect.right - cli_rect.left
+        ch = cli_rect.bottom - cli_rect.top
+        win_w = win_rect.right - win_rect.left
+        win_h = win_rect.bottom - win_rect.top
+        if cw < 32 or ch < 32 or win_w <= 0 or win_h <= 0:
+            return None
+
+        origin = _POINT(0, 0)
+        if not self._user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+            return None
+
+        sx = frame_w / float(win_w)
+        sy = frame_h / float(win_h)
+        x0 = int(round((origin.x - win_rect.left) * sx))
+        y0 = int(round((origin.y - win_rect.top) * sy))
+        x1 = int(round((origin.x - win_rect.left + cw) * sx))
+        y1 = int(round((origin.y - win_rect.top + ch) * sy))
+
+        x0 = max(0, min(frame_w - 1, x0))
+        y0 = max(0, min(frame_h - 1, y0))
+        x1 = max(x0 + 1, min(frame_w, x1))
+        y1 = max(y0 + 1, min(frame_h, y1))
+        if (x1 - x0) < 32 or (y1 - y0) < 32:
+            return None
+        return x0, y0, x1, y1
+
+    def _create_capture(self, target: WindowTarget):
+        from windows_capture import WindowsCapture
+
+        try:
+            try:
+                return WindowsCapture(
+                    window_hwnd=target.handle,
+                    cursor_capture=False,
+                    draw_border=False,
+                )
+            except TypeError:
+                raise
+            except Exception:
+                return WindowsCapture(
+                    window_hwnd=target.handle,
+                    cursor_capture=False,
+                    draw_border=None,
+                )
+        except TypeError:
+            try:
+                return WindowsCapture(
+                    window_name=target.title,
+                    cursor_capture=False,
+                    draw_border=False,
+                )
+            except Exception:
+                return WindowsCapture(
+                    window_name=target.title,
+                    cursor_capture=False,
+                    draw_border=None,
+                )
+
+    def run_capture(
+        self,
+        target: WindowTarget,
+        on_frame: Callable[[bytes], None],
+        stop_event: threading.Event,
+        fps: int = 60,
+        quality: int = 78,
+    ) -> None:
+        import cv2
+
+        hwnd = target.handle
+        min_interval = 1.0 / float(max(1, min(120, fps)))
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(10, min(100, int(quality)))]
+
+        capture = self._create_capture(target)
+        closed_event = threading.Event()
+        capture_error: list[BaseException] = []
+        control_holder: list[object] = []
+        last_sent = [0.0]
+
+        @capture.event
+        def on_frame_arrived(frame, capture_control):
+            if not control_holder:
+                control_holder.append(capture_control)
+            if stop_event.is_set() or not self._user32.IsWindow(hwnd):
+                try:
+                    capture_control.stop()
+                except Exception:
+                    pass
+                return
+
+            now = time.monotonic()
+            if (now - last_sent[0]) < min_interval:
+                return
+
+            buf = frame.frame_buffer
+            if buf is None or buf.ndim < 3:
+                return
+            fh, fw = buf.shape[0], buf.shape[1]
+            if fw < 32 or fh < 32:
+                # Minimized or invalid surface: discard without closing the WGC session
+                return
+
+            crop = self._get_client_crop_ratios(hwnd, fw, fh)
+            if crop is not None:
+                x0, y0, x1, y1 = crop
+                img = buf[y0:y1, x0:x1, :3]
+            else:
+                if self._user32.IsIconic(hwnd):
+                    return
+                img = buf[:, :, :3]
+
+            if img.shape[1] < 32 or img.shape[0] < 32:
+                return
+
+            if img.shape[1] != TARGET_WIDTH or img.shape[0] != TARGET_HEIGHT:
+                img = cv2.resize(img, (TARGET_WIDTH, TARGET_HEIGHT), interpolation=cv2.INTER_LINEAR)
+
+            ok, encoded = cv2.imencode(".jpg", img, encode_params)
+            if ok:
+                last_sent[0] = now
+                on_frame(encoded.tobytes())
+
+        @capture.event
+        def on_closed():
+            closed_event.set()
+
+        def _capture_worker():
+            try:
+                capture.start()
+            except BaseException as exc:
+                capture_error.append(exc)
+            finally:
+                closed_event.set()
+
+        worker = threading.Thread(target=_capture_worker, daemon=True, name="wgc-capture")
+        worker.start()
+
+        while not closed_event.wait(0.2):
+            if stop_event.is_set() or not self._user32.IsWindow(hwnd):
+                if control_holder:
+                    try:
+                        control_holder[0].stop()
+                    except Exception:
+                        pass
+                break
+
+        worker.join(timeout=2.0)
+        if capture_error and not stop_event.is_set():
+            raise capture_error[0]
+
+    def _find_touch_hwnd(self, parent_hwnd: int) -> int:
+        """Select the largest visible child window inside Cemu's GamePad window (fallback to parent)."""
+        best_hwnd = parent_hwnd
+        best_area = 0
+
+        enum_child_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _child_cb(child: int, _lparam: int) -> bool:
+            nonlocal best_hwnd, best_area
+            if not self._user32.IsWindowVisible(child):
+                return True
+            rect = _RECT()
+            if not self._user32.GetClientRect(child, ctypes.byref(rect)):
+                return True
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            area = w * h
+            if w > 0 and h > 0 and area > best_area:
+                best_area = area
+                best_hwnd = int(child)
+            return True
+
+        self._user32.EnumChildWindows(parent_hwnd, enum_child_t(_child_cb), 0)
+        return best_hwnd
+
+    def inject_touch(
+        self,
+        target: WindowTarget,
+        action: str,
+        nx: float,
+        ny: float,
+    ) -> None:
+        hwnd = target.handle
+        if not self._user32.IsWindow(hwnd) or self._user32.IsIconic(hwnd):
+            return
+
+        dst_hwnd = self._find_touch_hwnd(hwnd)
+        rect = _RECT()
+        if not self._user32.GetClientRect(dst_hwnd, ctypes.byref(rect)):
+            return
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w <= 1 or h <= 1:
+            return
+
+        nx = max(0.0, min(1.0, float(nx)))
+        ny = max(0.0, min(1.0, float(ny)))
+        cx = max(0, min(w - 1, int(round(nx * (w - 1)))))
+        cy = max(0, min(h - 1, int(round(ny * (h - 1)))))
+
+        if self.fallback_cursor:
+            pt = _POINT(cx, cy)
+            if not self._user32.ClientToScreen(dst_hwnd, ctypes.byref(pt)):
+                return
+            self._user32.SetCursorPos(pt.x, pt.y)
+            if action == "down":
+                self._user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            elif action == "up":
+                self._user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            return
+
+        lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+        if action == "down":
+            self._user32.PostMessageW(dst_hwnd, WM_MOUSEMOVE, 0, lparam)
+            self._user32.PostMessageW(dst_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
+        elif action == "move":
+            self._user32.PostMessageW(dst_hwnd, WM_MOUSEMOVE, MK_LBUTTON, lparam)
+        elif action == "up":
+            self._user32.PostMessageW(dst_hwnd, WM_MOUSEMOVE, MK_LBUTTON, lparam)
+            self._user32.PostMessageW(dst_hwnd, WM_LBUTTONUP, 0, lparam)

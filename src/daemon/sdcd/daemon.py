@@ -27,8 +27,15 @@ import dbus.mainloop.glib
 from gi.repository import GLib
 
 from . import bluez, hid, usb
-from .deck import DeckController, DeckInput, SharedInput, rebind_all
+from .deck import DIGITAL, DeckController, DeckInput, SharedInput, rebind_all
+from .dsu import DsuServer
+from .keepalive import UinputKeepalive
 from .profiles import DEFAULT_PROFILE, Battery, Encoder, get_profile, profile_list
+
+try:
+    import power
+except ImportError:
+    power = None
 
 log = logging.getLogger("sdcd")
 
@@ -36,6 +43,11 @@ PAIRING_SECONDS = 180
 RECONNECT_INTERVAL = 2.5
 QAM_TAP_MAX = 0.6  # seconds: tap ⋯ toggles the screen
 QAM_HOLD_STOP = 2.0  # seconds: hold ⋯ stops controller mode
+STEAM_TAP_MAX = 0.6  # seconds: quick tap on STEAM forwards Xbox Guide button
+STEAM_TAP_PULSE = 0.08  # seconds: pulse width for deferred Guide button tap
+BRIGHTNESS_DEADZONE = 8000
+BRIGHTNESS_TICK_S = 0.14
+BRIGHTNESS_STEP_PCT = 5
 BATTERY = "/sys/class/power_supply/BAT1"
 BT_ADDRESS = "/sys/class/bluetooth/hci0/address"
 RUNTIME_OPTIONS = ("screen_off", "pad_haptics", "qam_to_host", "keep_awake", "switch_deck_layout")
@@ -128,6 +140,9 @@ class Daemon:
         self.auto_reconnect = False
         self.target: str | None = None
         self.stats_since = time.monotonic()
+        self.dsu: DsuServer | None = None
+        self.streaming_active = False
+        self.keepalive = UinputKeepalive()
 
     def _connectable_hosts(self) -> list[dict]:
         """Paired hosts compatible with the active profile and still paired in BlueZ."""
@@ -196,6 +211,12 @@ class Daemon:
                 self._forget(msg.get("address", ""))
             elif cmd == "screen":
                 self.toggle_screen()
+            elif cmd == "streaming":
+                active = bool(msg.get("active", False))
+                self.streaming_active = active
+                self.keepalive.set_active(active and self.link is not None)
+                if power is not None:
+                    power.set_streaming_mode(active)
             elif cmd == "options":
                 self.options.update({k: v for k, v in msg.items() if k in RUNTIME_OPTIONS})
                 if self.encoder:
@@ -282,6 +303,7 @@ class Daemon:
         GLib.idle_add(self.loop.quit)
 
     def _cleanup(self):
+        self.keepalive.close()
         if self.link:
             self.link.close()
         if self.session_thread:
@@ -307,6 +329,9 @@ class Daemon:
         self.tick_count += 1
         if self.tick_count % 5 == 0:  # every 10 s
             self.battery = read_battery()
+            dsu = self.dsu
+            if dsu is not None:
+                dsu.set_battery(self.battery)
             link = self.link
             if link:
                 for report in self.profile.side_reports(self.battery):
@@ -491,6 +516,14 @@ class Daemon:
         else:
             self.screen_off = self.options["screen_off"]
             self.emit_state()
+            mac = (self.adapter.mac_bytes if (self.adapter and len(self.adapter.mac_bytes) == 6)
+                   else bt_address_bytes())
+            dsu = DsuServer(mac=mac, battery=self.battery)
+            dsu.set_battery(self.battery)
+            dsu.start()
+            self.dsu = dsu
+            if self.streaming_active:
+                self.keepalive.set_active(True)
             threading.Thread(target=self._read_deck, args=(link, deck, latest), daemon=True,
                              name="deck-reader").start()
             self.stats_since = time.monotonic()
@@ -498,6 +531,11 @@ class Daemon:
                 link.send_extra(report)
             link.run()
         finally:
+            self.keepalive.set_active(False)
+            dsu = self.dsu
+            self.dsu = None
+            if dsu is not None:
+                dsu.stop()
             deck.release()
             self.screen_off = False
             with self.link_lock:
@@ -519,7 +557,14 @@ class Daemon:
     def _read_deck(self, link: hid.Link | usb.Link, deck: DeckController, latest: SharedInput):
         qam_down_at = None
         qam_ours = True  # the current ⋯ press is for the plugin, not for the host
-        last_config = time.monotonic()
+        qam_chord_used = False
+        steam_down_at = None
+        steam_chord_used = False
+        steam_tap_until = None
+        last_bri_tick = 0.0
+        last_bri_pct = -1
+        last_activity = time.monotonic()
+        last_config = last_activity
         pads_clicked = (False, False)
         while link.alive.is_set():
             try:
@@ -534,16 +579,86 @@ class Daemon:
                 last_config = now
             state = DeckInput.parse(raw) if raw else None
             if state is None:
+                self.keepalive.maybe_pulse(now, last_activity)
                 continue
+
+            # Track real controller usage so uinput keepalive only fires while actively playing
+            if (
+                any(getattr(state, n) for n in DIGITAL)
+                or abs(state.lx) > 6000
+                or abs(state.ly) > 6000
+                or abs(state.rx) > 6000
+                or abs(state.ry) > 6000
+                or state.lt > 4000
+                or state.rt > 4000
+            ):
+                last_activity = now
+            self.keepalive.maybe_pulse(now, last_activity)
+
             # ⋯ (QAM) is ours unless the option passes it on to a controller type
             # that has the button; then Steam + ⋯ is ours instead.
             qam = state.qam
+            raw_steam = state.steam
+            raw_ly = state.ly
             if qam and qam_down_at is None:
                 qam_ours = (not (self.options["qam_to_host"] and self.profile.qam_button)
-                            or state.steam)
+                            or raw_steam)
+                qam_down_at = now
+                qam_chord_used = False
+
+            if raw_steam and steam_down_at is None:
+                steam_down_at = now
+                steam_chord_used = False
+            if qam and raw_steam:
+                steam_chord_used = True
+
+            # Brightness control chords: (⋯ + Left Stick ↑/↓) or (STEAM + Left Stick ↑/↓)
+            in_qam_bri = qam and qam_ours and (qam_chord_used or abs(raw_ly) > BRIGHTNESS_DEADZONE)
+            in_steam_bri = raw_steam and not qam and (steam_chord_used or abs(raw_ly) > BRIGHTNESS_DEADZONE)
+            if in_qam_bri:
+                qam_chord_used = True
+            if in_steam_bri:
+                steam_chord_used = True
+
+            if in_qam_bri or in_steam_bri:
+                state.lx = 0
+                state.ly = 0
+                if abs(raw_ly) > BRIGHTNESS_DEADZONE:
+                    if (now - last_bri_tick) >= BRIGHTNESS_TICK_S:
+                        step = BRIGHTNESS_STEP_PCT if raw_ly > 0 else -BRIGHTNESS_STEP_PCT
+                        last_bri_tick = now
+                        if power is not None:
+                            pct = power.step_brightness(step)
+                            if pct is not None and pct != last_bri_pct:
+                                last_bri_pct = pct
+                                self.emit(type="brightness", percent=pct)
+                else:
+                    last_bri_tick = 0.0
+            else:
+                last_bri_tick = 0.0
+                last_bri_pct = -1
+
+            # Hold back STEAM (Xbox Guide) while held so STEAM+Stick never triggers Windows Game Bar;
+            # quick tap without stick movement still forwards a clean Guide button pulse to the host.
+            if raw_steam:
+                state.steam = False
+            elif steam_down_at is not None:
+                if not steam_chord_used and (now - steam_down_at) <= STEAM_TAP_MAX:
+                    steam_tap_until = now + STEAM_TAP_PULSE
+                steam_down_at = None
+                steam_chord_used = False
+            if steam_tap_until is not None:
+                if now < steam_tap_until:
+                    state.steam = True
+                else:
+                    steam_tap_until = None
+
             state.qam = qam and not qam_ours
             latest.update(state)
             link.notify_input()
+            dsu = self.dsu
+            if dsu is not None:
+                dsu.update(state)
             enc = self.encoder
             if enc is not None and hasattr(enc, "on_raw_input"):
                 enc.on_raw_input(state, link, deck)
@@ -558,18 +673,16 @@ class Daemon:
                         _safe(deck.click_pulse, left)
             pads_clicked = clicked
 
-            # Our ⋯ press: tap toggles the screen. Holding ⋯ always stops.
-            if qam and qam_down_at is None:
-                qam_down_at = now
-            elif qam and now - qam_down_at >= QAM_HOLD_STOP:
+            # Our ⋯ press: tap toggles the screen. Holding ⋯ without chord always stops.
+            if qam and not qam_chord_used and qam_down_at is not None and now - qam_down_at >= QAM_HOLD_STOP:
                 _safe(deck.rumble, 0, 200)
                 self.stop("stopped from the Deck")
                 return
-                return
             elif not qam and qam_down_at is not None:
-                if qam_ours and now - qam_down_at <= QAM_TAP_MAX:
+                if qam_ours and not qam_chord_used and now - qam_down_at <= QAM_TAP_MAX:
                     self.toggle_screen()
                 qam_down_at = None
+                qam_chord_used = False
 
 
 def _safe(fn, *args):
