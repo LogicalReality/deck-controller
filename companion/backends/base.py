@@ -26,14 +26,19 @@ class GamePadBackend(ABC):
     def run_capture(
         self,
         target: WindowTarget,
-        on_frame: Callable[[bytes], None],
+        on_frame: Callable[[object], None],
         stop_event: threading.Event,
         fps: int = 60,
         quality: int = 85,
         width: int = 1280,
         height: int = 720,
+        codec: str = "mjpeg",
+        bitrate_kbps: int = 6000,
+        encoder_name: str | None = None,
+        on_init_segment: Callable[[bytes, str], None] | None = None,
+        keyframe_event: threading.Event | None = None,
     ) -> None:
-        """Capture frames from `target`, encode as JPEG, and invoke `on_frame` until stopped or closed."""
+        """Capture frames from `target`, encode as MJPEG or H.264 fMP4, and invoke callbacks until stopped or closed."""
 
     @abstractmethod
     def inject_touch(

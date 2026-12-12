@@ -229,18 +229,39 @@ class WindowsWgcBackend(GamePadBackend):
     def run_capture(
         self,
         target: WindowTarget,
-        on_frame: Callable[[bytes], None],
+        on_frame: Callable[[object], None],
         stop_event: threading.Event,
         fps: int = 60,
         quality: int = 85,
         width: int = TARGET_WIDTH,
         height: int = TARGET_HEIGHT,
+        codec: str = "mjpeg",
+        bitrate_kbps: int = 6000,
+        encoder_name: str | None = None,
+        on_init_segment: Callable[[bytes, str], None] | None = None,
+        keyframe_event: threading.Event | None = None,
     ) -> None:
         import cv2
 
         hwnd = target.handle
+        use_h264 = (codec == "h264")
         target_w = max(320, int(width))
         target_h = max(180, int(height))
+        h264_enc = None
+        if use_h264:
+            from video_encoder import H264Fmp4Encoder
+
+            h264_enc = H264Fmp4Encoder(
+                width=target_w,
+                height=target_h,
+                fps=fps,
+                bitrate_kbps=bitrate_kbps,
+                preferred_encoder=encoder_name,
+            )
+            target_w = h264_enc.width
+            target_h = h264_enc.height
+            print(f"[OK] H.264 encoder active: {h264_enc.encoder_name} ({h264_enc.encoder_label})")
+
         min_interval = 1.0 / float(max(1, min(120, fps)))
         capture_gate = min_interval * 0.90  # avoid aliasing with 60 Hz vsync
         encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(10, min(100, int(quality)))]
@@ -252,19 +273,49 @@ class WindowsWgcBackend(GamePadBackend):
         last_captured = [0.0]
         mailbox = _LatestFrameBox()
 
+        def _emit_h264(bgr_img, want_kf: bool, ts: float):
+            new_init, frags = h264_enc.encode_bgr(bgr_img, force_keyframe=want_kf, now=ts)
+            if new_init and on_init_segment is not None:
+                on_init_segment(new_init, h264_enc.codec_mime)
+            got_kf = False
+            for is_kf, frag in frags:
+                if is_kf:
+                    got_kf = True
+                on_frame((is_kf, frag))
+            # Flush 1-frame mov muxer pipeline immediately when a newly joined client requested a keyframe
+            if want_kf and not got_kf:
+                new_init2, frags2 = h264_enc.encode_bgr(bgr_img, force_keyframe=False, now=ts + 0.002)
+                if new_init2 and on_init_segment is not None:
+                    on_init_segment(new_init2, h264_enc.codec_mime)
+                for is_kf, frag in frags2:
+                    on_frame((is_kf, frag))
+
         def _encoder_worker():
             prev_sig: bytes | None = None
+            last_resized = None
+            last_emitted_ts = 0.0
             while not stop_event.is_set():
                 img, closed = mailbox.take()
+                now = time.monotonic()
+                want_kf = bool(keyframe_event is not None and keyframe_event.is_set())
+
                 if img is None:
                     if closed:
                         break
+                    if use_h264 and last_resized is not None and (want_kf or (now - last_emitted_ts) >= 0.15):
+                        if want_kf and keyframe_event is not None:
+                            keyframe_event.clear()
+                        _emit_h264(last_resized, want_kf, now)
+                        last_emitted_ts = now
                     continue
 
-                # Skip identical frames (static menus / 30 FPS games) to save Wi-Fi & Deck CPU
                 sig = img[::16, ::16].tobytes()
-                if sig == prev_sig:
-                    continue
+                if use_h264:
+                    if sig == prev_sig and not want_kf and (now - last_emitted_ts) < 0.15:
+                        continue
+                else:
+                    if sig == prev_sig:
+                        continue
                 prev_sig = sig
 
                 ih, iw = img.shape[0], img.shape[1]
@@ -272,9 +323,17 @@ class WindowsWgcBackend(GamePadBackend):
                     interp = cv2.INTER_AREA if (iw > target_w or ih > target_h) else cv2.INTER_LINEAR
                     img = cv2.resize(img, (target_w, target_h), interpolation=interp)
 
-                ok, encoded = cv2.imencode(".jpg", img, encode_params)
-                if ok:
-                    on_frame(encoded.tobytes())
+                if use_h264:
+                    last_resized = img
+                    if want_kf and keyframe_event is not None:
+                        keyframe_event.clear()
+                    _emit_h264(img, want_kf, now)
+                    last_emitted_ts = now
+                else:
+                    ok, encoded = cv2.imencode(".jpg", img, encode_params)
+                    if ok:
+                        on_frame(encoded.tobytes())
+                        last_emitted_ts = now
 
         @capture.event
         def on_frame_arrived(frame, capture_control):
@@ -327,7 +386,7 @@ class WindowsWgcBackend(GamePadBackend):
             finally:
                 closed_event.set()
 
-        enc_thread = threading.Thread(target=_encoder_worker, daemon=True, name="mjpeg-encoder")
+        enc_thread = threading.Thread(target=_encoder_worker, daemon=True, name="video-encoder")
         enc_thread.start()
         worker = threading.Thread(target=_capture_worker, daemon=True, name="wgc-capture")
         worker.start()
@@ -345,6 +404,8 @@ class WindowsWgcBackend(GamePadBackend):
             mailbox.close()
             worker.join(timeout=2.0)
             enc_thread.join(timeout=2.0)
+            if h264_enc is not None:
+                h264_enc.close()
 
         if capture_error and not stop_event.is_set():
             raise capture_error[0]

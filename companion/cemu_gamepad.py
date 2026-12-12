@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Cross-platform PC companion for Deck Controller Wii U GamePad mode (Cemu).
 
-Streams Cemu's secondary GamePad window over MJPEG (:17893), receives low-latency
-UDP touch events (:17894) from the Steam Deck, and keeps the Deck service informed
-via periodic heartbeats (:17892/gamepad/start & /gamepad/stop).
+Streams Cemu's secondary GamePad window over H.264 fMP4 (/stream.mp4) or MJPEG
+(/stream.mjpg) on :17893, receives low-latency UDP touch events (:17894) from
+the Steam Deck, and keeps the Deck service informed via periodic heartbeats.
 """
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -27,6 +28,7 @@ if _COMPANION_DIR not in sys.path:
     sys.path.insert(0, _COMPANION_DIR)
 
 from backends import GamePadBackend, WindowTarget, create_backend
+from video_encoder import H264ProbeResult, probe_h264_encoder
 
 DECK_HTTP_PORT = 17892
 DSU_PORT = 26760
@@ -45,25 +47,35 @@ def _config_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".config", "deck-controller", "companion.json")
 
 
-def load_saved_deck_ip() -> str | None:
+def _load_config() -> dict:
     path = _config_path()
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        ip = str(data.get("deck_ip", "")).strip()
-        return ip or None
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        return None
+        return {}
 
 
-def save_deck_ip(ip: str) -> None:
+def _save_config(updates: dict) -> None:
     path = _config_path()
+    cfg = _load_config()
+    cfg.update(updates)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"deck_ip": ip}, f, indent=2)
+            json.dump(cfg, f, indent=2)
     except OSError:
         pass
+
+
+def load_saved_deck_ip() -> str | None:
+    ip = str(_load_config().get("deck_ip", "")).strip()
+    return ip or None
+
+
+def save_deck_ip(ip: str) -> None:
+    _save_config({"deck_ip": ip})
 
 
 def ping_deck(ip: str, timeout: float = 0.6) -> bool:
@@ -120,13 +132,11 @@ def discover_steam_deck(explicit_ip: str | None = None) -> str:
         save_deck_ip(resolved)
         return resolved
 
-    # 1. Saved IP from previous session
     saved = load_saved_deck_ip()
     if saved and ping_deck(saved, timeout=0.8):
         print(f"[OK] Found Steam Deck via saved config: {saved}")
         return saved
 
-    # 2. mDNS hostname resolved explicitly to IPv4
     try:
         mdns_ip = socket.gethostbyname("steamdeck.local")
         if mdns_ip and ping_deck(mdns_ip, timeout=0.9):
@@ -136,7 +146,6 @@ def discover_steam_deck(explicit_ip: str | None = None) -> str:
     except OSError:
         pass
 
-    # 3. Parallel /24 LAN subnet scan
     print("[*] Scanning local LAN for Steam Deck (:17892/ping)...")
     subnets: list[ipaddress.IPv4Network] = []
     seen_nets: set[str] = set()
@@ -185,6 +194,211 @@ def post_deck_json(deck_ip: str, path: str, payload: dict | None = None, timeout
         return False
 
 
+# ---------------- Interactive Arrow-Key Codec Selector ----------------
+
+def _enable_windows_ansi() -> bool:
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32(0)
+        if k32.GetConsoleMode(handle, ctypes.byref(mode)):
+            k32.SetConsoleMode(handle, mode.value | 0x0004)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _read_nav_key() -> str:
+    """Read a single navigation keypress: 'up', 'down', 'enter', '1', '2'."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        while True:
+            ch = msvcrt.getwch()
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch in ("\r", "\n"):
+                return "enter"
+            if ch in ("\x00", "\xe0"):
+                ch2 = msvcrt.getwch()
+                if ch2 == "H":
+                    return "up"
+                if ch2 == "P":
+                    return "down"
+            elif ch in ("w", "W", "k", "K"):
+                return "up"
+            elif ch in ("s", "S", "j", "J"):
+                return "down"
+            elif ch in ("1", "2"):
+                return ch
+    else:
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            while True:
+                ch = sys.stdin.read(1)
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                if ch in ("\r", "\n"):
+                    return "enter"
+                if ch == "\x1b":
+                    seq = sys.stdin.read(2)
+                    if seq == "[A":
+                        return "up"
+                    if seq == "[B":
+                        return "down"
+                elif ch in ("w", "W", "k", "K"):
+                    return "up"
+                elif ch in ("s", "S", "j", "J"):
+                    return "down"
+                elif ch in ("1", "2"):
+                    return ch
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def choose_codec_interactive(
+    probe: H264ProbeResult,
+    width: int,
+    height: int,
+    fps: int,
+    quality: int,
+    bitrate_kbps: int,
+) -> tuple[str, str | None]:
+    """Prompt the user with an arrow-key menu to pick H.264 or MJPEG."""
+    res_txt = f"{width}x{height} @ {fps} FPS"
+    mbps = bitrate_kbps / 1000.0
+
+    if probe.available and probe.is_hardware:
+        options = [
+            {
+                "codec": "h264",
+                "encoder": probe.encoder_name,
+                "enabled": True,
+                "title": f"H.264 por GPU - {probe.label} [{probe.encoder_name}] (Recomendado)",
+                "desc1": f"{res_txt} | ~{mbps:.0f} Mbps Wi-Fi | Usa el chip de video de tu GPU (menor carga de CPU).",
+                "desc2": "Decodificacion por hardware en la Steam Deck: mas fluido, menos calor y menos bateria.",
+            },
+            {
+                "codec": "mjpeg",
+                "encoder": None,
+                "enabled": True,
+                "title": "MJPEG 720p (Clasico / Alta compatibilidad)",
+                "desc1": f"{res_txt} (JPEG Q{quality}) | ~30-45 Mbps Wi-Fi | Comprime JPEG en CPU.",
+                "desc2": "No usa el codificador H.264 de la GPU; util si notas algun problema con H.264.",
+            },
+        ]
+    elif probe.available:
+        options = [
+            {
+                "codec": "mjpeg",
+                "encoder": None,
+                "enabled": True,
+                "title": "MJPEG 720p (Recomendado - sin GPU H.264 detectada)",
+                "desc1": f"{res_txt} (JPEG Q{quality}) | ~30-45 Mbps Wi-Fi | Baja latencia sin saturar la CPU.",
+                "desc2": "Ideal cuando tu equipo no expone codificacion H.264 por hardware.",
+            },
+            {
+                "codec": "h264",
+                "encoder": probe.encoder_name,
+                "enabled": True,
+                "title": f"H.264 por CPU [{probe.encoder_name}]",
+                "desc1": f"{res_txt} | ~{mbps:.0f} Mbps Wi-Fi | Mucho menos trafico Wi-Fi y decodificacion GPU en Deck.",
+                "desc2": "Usa mas CPU en tu PC al no contar con codificador H.264 por hardware.",
+            },
+        ]
+    else:
+        options = [
+            {
+                "codec": "mjpeg",
+                "encoder": None,
+                "enabled": True,
+                "title": "MJPEG 720p (Recomendado)",
+                "desc1": f"{res_txt} (JPEG Q{quality}) | ~30-45 Mbps Wi-Fi | Listo para usar sin PyAV.",
+                "desc2": "Para habilitar H.264 por GPU, ejecuta de nuevo companion\\install-windows.ps1 (instala 'av').",
+            },
+            {
+                "codec": "h264",
+                "encoder": None,
+                "enabled": False,
+                "title": "H.264 (No disponible - falta instalar PyAV 'av')",
+                "desc1": "Re-ejecuta companion\\install-windows.ps1 para instalar PyAV y habilitar H.264 por GPU.",
+                "desc2": "Si eliges esta opcion ahora, se usara MJPEG automaticamente.",
+            },
+        ]
+
+    use_ansi = _enable_windows_ansi()
+    selected = 0
+
+    def _render(first: bool) -> int:
+        lines: list[str] = []
+        lines.append("=" * 72)
+        lines.append("  Deck Controller - Modo de video para Wii U GamePad (Cemu)")
+        lines.append("=" * 72)
+        lines.append("  Desplazate con las flechas [Arriba/Abajo] y presiona [Enter]:")
+        lines.append("")
+        for idx, opt in enumerate(options):
+            is_sel = idx == selected
+            prefix = " > " if is_sel else "   "
+            if use_ansi:
+                color = "\x1b[1;36m" if is_sel else "\x1b[0;37m"
+                dim = "\x1b[0;36m" if is_sel else "\x1b[2;37m"
+                rst = "\x1b[0m"
+                lines.append(f"{color}{prefix}[{idx + 1}] {opt['title']}{rst}")
+                lines.append(f"{dim}       {opt['desc1']}{rst}")
+                lines.append(f"{dim}       {opt['desc2']}{rst}")
+            else:
+                lines.append(f"{prefix}[{idx + 1}] {opt['title']}")
+                lines.append(f"       {opt['desc1']}")
+                lines.append(f"       {opt['desc2']}")
+            lines.append("")
+        lines.append("=" * 72)
+
+        if not first and use_ansi:
+            sys.stdout.write(f"\x1b[{len(lines)}A")
+        for line in lines:
+            if use_ansi:
+                sys.stdout.write(f"\x1b[2K{line}\n")
+            else:
+                sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+        return len(lines)
+
+    _render(first=True)
+    while True:
+        key = _read_nav_key()
+        if key == "up":
+            selected = (selected - 1) % len(options)
+            _render(first=False)
+        elif key == "down":
+            selected = (selected + 1) % len(options)
+            _render(first=False)
+        elif key == "1":
+            selected = 0
+            _render(first=False)
+        elif key == "2":
+            selected = 1
+            _render(first=False)
+        elif key == "enter":
+            choice = options[selected]
+            if not choice["enabled"]:
+                print("\n[!] PyAV ('av') no esta instalado todavia; continuando con MJPEG 720p.")
+                return "mjpeg", None
+            print("")
+            return choice["codec"], choice["encoder"]
+
+
+# ---------------- Stream Stores & HTTP Server ----------------
+
 class FrameStore:
     """Thread-safe latest-frame broadcaster for MJPEG clients."""
 
@@ -218,7 +432,108 @@ class FrameStore:
             return self._frame, self._seq, self._closed
 
 
-def start_mjpeg_server(port: int, store: FrameStore) -> ThreadingHTTPServer:
+class H264StreamStore:
+    """Thread-safe fMP4 init-segment & fragment ring buffer for MSE H.264 clients."""
+
+    def __init__(self, maxlen: int = 120):
+        self._cond = threading.Condition()
+        self._init_segment: bytes = b""
+        self._codec_mime: str = "avc1.42E01F"
+        self._ring: deque[tuple[int, bool, bytes]] = deque(maxlen=maxlen)
+        self._seq = 0
+        self._closed = False
+        self.keyframe_event = threading.Event()
+
+    def set_init(self, init_segment: bytes, codec_mime: str) -> None:
+        with self._cond:
+            self._init_segment = init_segment
+            self._codec_mime = codec_mime or "avc1.42E01F"
+            self._cond.notify_all()
+
+    def append_fragment(self, is_keyframe: bool, chunk: bytes) -> None:
+        with self._cond:
+            self._seq += 1
+            self._ring.append((self._seq, bool(is_keyframe), chunk))
+            self._cond.notify_all()
+
+    def request_keyframe(self) -> None:
+        self.keyframe_event.set()
+
+    def clear(self) -> None:
+        with self._cond:
+            self._init_segment = b""
+            self._ring.clear()
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def wait_init(self, timeout: float = 5.0) -> tuple[bytes, str, bool]:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not self._closed and not self._init_segment:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=min(0.25, rem))
+            return self._init_segment, self._codec_mime, self._closed
+
+    def wait_fragments(
+        self,
+        last_seq: int,
+        need_keyframe: bool,
+        timeout: float = 1.5,
+    ) -> tuple[list[tuple[int, bool, bytes]], bool, bool]:
+        """Return (fragments, resynced_needs_kf, closed) for a streaming HTTP client."""
+        with self._cond:
+            if not self._closed:
+                # Check if matching fragments are already queued
+                ready = [item for item in self._ring if item[0] > last_seq]
+                if need_keyframe:
+                    ready = [item for item in ready if item[1]]
+                if not ready:
+                    self._cond.wait(timeout=timeout)
+            if self._closed:
+                return [], need_keyframe, True
+
+            items = list(self._ring)
+            if not items:
+                return [], need_keyframe, False
+
+            if need_keyframe:
+                # Start from the latest available keyframe (with seq > last_seq if last_seq > 0)
+                kf_idx = -1
+                for i, (seq, is_kf, _) in enumerate(items):
+                    if is_kf and seq > last_seq:
+                        kf_idx = i
+                if kf_idx == -1:
+                    return [], True, False
+                return items[kf_idx:], False, False
+
+            # Normal streaming: check if client fell out of ring buffer
+            oldest_seq = items[0][0]
+            if last_seq < oldest_seq - 1:
+                # Resync cleanly on latest keyframe in ring
+                kf_idx = -1
+                for i, (_, is_kf, _) in enumerate(items):
+                    if is_kf:
+                        kf_idx = i
+                if kf_idx != -1:
+                    return items[kf_idx:], False, False
+                self.keyframe_event.set()
+                return [], True, False
+
+            out = [item for item in items if item[0] > last_seq]
+            return out, False, False
+
+
+def start_mjpeg_server(
+    port: int,
+    store: FrameStore,
+    h264_store: H264StreamStore | None = None,
+) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -227,12 +542,68 @@ def start_mjpeg_server(port: int, store: FrameStore) -> ThreadingHTTPServer:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Expose-Headers", "X-Video-Codec")
 
         def do_OPTIONS(self):
             self.send_response(204)
             self._send_cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _serve_h264_stream(self):
+            if h264_store is None:
+                self.send_response(404)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+            except OSError:
+                pass
+
+            h264_store.request_keyframe()
+            init_seg, codec_mime, closed = h264_store.wait_init(timeout=5.0)
+            if closed or not init_seg:
+                self.send_response(503)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            self.send_response(200)
+            self._send_cors()
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("X-Video-Codec", codec_mime)
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            try:
+                self.wfile.write(init_seg)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
+
+            h264_store.request_keyframe()
+            last_seq = 0
+            need_kf = True
+            while True:
+                frags, need_kf, closed = h264_store.wait_fragments(last_seq, need_kf, timeout=1.5)
+                if closed:
+                    break
+                if not frags:
+                    continue
+                try:
+                    for seq, _, chunk in frags:
+                        self.wfile.write(chunk)
+                        last_seq = seq
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    break
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -245,6 +616,10 @@ def start_mjpeg_server(port: int, store: FrameStore) -> ThreadingHTTPServer:
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if path == "/stream.mp4":
+                self._serve_h264_stream()
                 return
 
             if path != "/stream.mjpg":
@@ -292,7 +667,7 @@ def start_mjpeg_server(port: int, store: FrameStore) -> ThreadingHTTPServer:
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True, name="mjpeg-http").start()
+    threading.Thread(target=server.serve_forever, daemon=True, name="stream-http").start()
     return server
 
 
@@ -351,10 +726,8 @@ class TouchUdpListener:
                 continue
 
             if action_code == 0:
-                # down: always accept and anchor sequence
                 last_seq = seq
             else:
-                # move / up: drop out-of-order stale packets
                 if seq < last_seq:
                     continue
                 if action_code == 2:
@@ -375,10 +748,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Stream Cemu's Wii U GamePad window to Steam Deck with touch & DSU gyro."
     )
     parser.add_argument("--deck-ip", default=None, help="Steam Deck IPv4 address (auto-detected if omitted)")
-    parser.add_argument("--port", type=int, default=DEFAULT_STREAM_PORT, help="Local MJPEG HTTP port (default: 17893)")
+    parser.add_argument("--port", type=int, default=DEFAULT_STREAM_PORT, help="Local stream HTTP port (default: 17893)")
     parser.add_argument("--touch-port", type=int, default=DEFAULT_TOUCH_PORT, help="Local touch UDP port (default: 17894)")
+    parser.add_argument(
+        "--codec",
+        choices=["auto", "h264", "mjpeg"],
+        default=None,
+        help="Video codec: auto, h264, or mjpeg (omit for interactive arrow-key selector)",
+    )
     parser.add_argument("--fps", type=int, default=60, help="Target stream FPS (default: 60)")
-    parser.add_argument("--quality", type=int, default=85, help="JPEG quality 10..100 (default: 85)")
+    parser.add_argument("--quality", type=int, default=85, help="MJPEG quality 10..100 (default: 85)")
+    parser.add_argument("--bitrate", type=int, default=6000, help="H.264 bitrate in kbps (default: 6000)")
     parser.add_argument("--width", type=int, default=1280, help="Stream width in pixels (default: 1280)")
     parser.add_argument("--height", type=int, default=720, help="Stream height in pixels (default: 720)")
     parser.add_argument("--window", default=None, help="Optional custom window title substring")
@@ -390,26 +770,67 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def resolve_codec(args: argparse.Namespace) -> tuple[str, str | None]:
+    """Resolve codec via CLI flag or interactive arrow-key prompt."""
+    if args.codec == "mjpeg":
+        return "mjpeg", None
+
+    probe = probe_h264_encoder()
+    if args.codec == "h264":
+        if probe.available:
+            return "h264", probe.encoder_name
+        print("[!] H.264 requested but PyAV/H.264 encoder is unavailable; falling back to MJPEG.")
+        return "mjpeg", None
+
+    if args.codec == "auto" or not sys.stdin.isatty():
+        if probe.available and probe.is_hardware:
+            return "h264", probe.encoder_name
+        return "mjpeg", None
+
+    return choose_codec_interactive(
+        probe,
+        width=args.width,
+        height=args.height,
+        fps=args.fps,
+        quality=args.quality,
+        bitrate_kbps=args.bitrate,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    try:
+        selected_codec, encoder_name = resolve_codec(args)
+    except KeyboardInterrupt:
+        print("\n[*] Cancelled.")
+        return 0
+
     backend = create_backend(fallback_cursor=args.fallback_cursor)
     deck_ip = discover_steam_deck(args.deck_ip)
     local_ip = get_local_ip_for_target(deck_ip)
-    stream_url = f"http://{local_ip}:{args.port}/stream.mjpg"
+    stream_path = "/stream.mp4" if selected_codec == "h264" else "/stream.mjpg"
+    stream_url = f"http://{local_ip}:{args.port}{stream_path}"
 
-    print("=" * 64)
-    print("  Deck Controller — Cemu Wii U GamePad Companion")
-    print("=" * 64)
+    profile_str = (
+        f"{args.width}x{args.height} @ {args.fps} FPS (H.264 {args.bitrate} kbps, {encoder_name or 'auto'})"
+        if selected_codec == "h264"
+        else f"{args.width}x{args.height} @ {args.fps} FPS (MJPEG Q{args.quality})"
+    )
+
+    print("=" * 68)
+    print("  Deck Controller - Cemu Wii U GamePad Companion")
+    print("=" * 68)
     print(f"  Steam Deck IPv4 : {deck_ip}")
-    print(f"  Cemu DSU Server : {deck_ip}:{DSU_PORT}  (configure in Cemu -> Options -> Input / DSU)")
+    print(f"  Cemu DSU Server : {deck_ip}:{DSU_PORT}  (Cemu -> Options -> Input / DSU)")
     print(f"  Local Stream    : {stream_url}")
-    print(f"  Stream Profile  : {args.width}x{args.height} @ {args.fps} FPS (JPEG Q{args.quality})")
+    print(f"  Stream Profile  : {profile_str}")
     print(f"  Touch UDP Port  : {args.touch_port}/UDP")
     print(f"  Touch Mode      : {'fallback cursor' if args.fallback_cursor else 'background PostMessageW'}")
-    print("=" * 64)
+    print("=" * 68)
 
     stop_event = threading.Event()
     store = FrameStore()
+    h264_store = H264StreamStore()
     target_lock = threading.Lock()
     active_target: list[WindowTarget | None] = [None]
 
@@ -421,7 +842,7 @@ def main(argv: list[str] | None = None) -> int:
         with target_lock:
             active_target[0] = t
 
-    http_srv = start_mjpeg_server(args.port, store)
+    http_srv = start_mjpeg_server(args.port, store, h264_store=h264_store)
     touch_srv = TouchUdpListener(args.touch_port, backend, get_target, stop_event)
     touch_srv.start()
 
@@ -434,11 +855,16 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_sig)
 
+    start_payload = {
+        "stream_url": stream_url,
+        "touch_port": args.touch_port,
+        "codec": selected_codec,
+    }
+
     def _heartbeat_loop():
-        payload = {"stream_url": stream_url, "touch_port": args.touch_port}
         while not stop_event.wait(HEARTBEAT_INTERVAL_S):
             if get_target() is not None:
-                post_deck_json(deck_ip, "/gamepad/start", payload)
+                post_deck_json(deck_ip, "/gamepad/start", start_payload)
 
     threading.Thread(target=_heartbeat_loop, daemon=True, name="deck-heartbeat").start()
 
@@ -457,17 +883,29 @@ def main(argv: list[str] | None = None) -> int:
             waiting_logged = False
             print(f"[OK] Capturing window: '{target.title}' (hwnd={target.handle})")
             set_target(target)
-            post_deck_json(deck_ip, "/gamepad/start", {"stream_url": stream_url, "touch_port": args.touch_port})
+            post_deck_json(deck_ip, "/gamepad/start", start_payload)
+
+            def _on_frame(payload):
+                if selected_codec == "h264":
+                    is_kf, chunk = payload
+                    h264_store.append_fragment(is_kf, chunk)
+                else:
+                    store.update(payload)
 
             try:
                 backend.run_capture(
                     target,
-                    on_frame=store.update,
+                    on_frame=_on_frame,
                     stop_event=stop_event,
                     fps=args.fps,
                     quality=args.quality,
                     width=args.width,
                     height=args.height,
+                    codec=selected_codec,
+                    bitrate_kbps=args.bitrate,
+                    encoder_name=encoder_name,
+                    on_init_segment=h264_store.set_init if selected_codec == "h264" else None,
+                    keyframe_event=h264_store.keyframe_event if selected_codec == "h264" else None,
                 )
             except Exception as exc:
                 if not stop_event.is_set():
@@ -475,6 +913,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 set_target(None)
                 store.clear()
+                h264_store.clear()
                 post_deck_json(deck_ip, "/gamepad/stop")
                 if not stop_event.is_set():
                     print("[*] GamePad window closed; notified Steam Deck.")
@@ -483,6 +922,7 @@ def main(argv: list[str] | None = None) -> int:
         set_target(None)
         post_deck_json(deck_ip, "/gamepad/stop")
         store.close()
+        h264_store.close()
         touch_srv.stop()
         try:
             http_srv.shutdown()

@@ -14,7 +14,7 @@
 # ==============================================================================
 set -euo pipefail
 
-REPO_SLUG="${DECK_CONTROLLER_REPO:-yeguacelestial/deck-controller}"
+REPO_SLUG="${DECK_CONTROLLER_REPO:-LogicalReality/deck-controller}"
 BRANCH="${DECK_CONTROLLER_BRANCH:-main}"
 
 DAEMON_DIR="/var/lib/deck-controller"
