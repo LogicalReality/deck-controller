@@ -4,8 +4,9 @@ While Controller mode grabs the physical Steam Deck controller away from usbhid,
 Steam / Gamescope stops seeing gamepad events and eventually dims the screen or
 launches the SteamOS screensaver even while the user is actively playing Cemu.
 
-This module creates a minimal virtual input device via /dev/uinput when GamePad
-streaming is active and emits a harmless KEY_F24 tap every ~20s ONLY while real
+This module creates a minimal virtual input device via /dev/uinput while a
+controller session is connected (both AOD battery-ring mode and GamePad
+streaming) and emits a harmless KEY_F24 tap every ~20s ONLY while real
 controller activity has been observed recently. If the user sets the Deck down,
 pulses stop so normal screen protection / idle dimming still works.
 """

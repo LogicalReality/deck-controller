@@ -110,6 +110,146 @@ def extract_avc_codec_mime(init_segment: bytes) -> str:
     return "avc1.42E01F"
 
 
+def iter_annexb_nals(data: bytes):
+    """Yield raw NAL unit payloads (without start codes) from an Annex-B byte buffer."""
+    n = len(data)
+    if n < 4:
+        return
+    starts: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        idx = data.find(b"\x00\x00\x01", pos)
+        if idx == -1:
+            break
+        if idx > 0 and data[idx - 1] == 0:
+            starts.append((idx - 1, idx + 3))
+        else:
+            starts.append((idx, idx + 3))
+        pos = idx + 3
+    for i, (_, payload_start) in enumerate(starts):
+        end = starts[i + 1][0] if i + 1 < len(starts) else n
+        if payload_start < end:
+            yield data[payload_start:end]
+
+
+def extract_sps_pps(data: bytes) -> tuple[bytes, bytes]:
+    """Extract (sps, pps) NAL payloads from either Annex-B bytes or an AVCC config record."""
+    if not data:
+        return b"", b""
+    sps = b""
+    pps = b""
+    # 1) Try Annex-B start codes first
+    for nal in iter_annexb_nals(data):
+        ntype = nal[0] & 0x1F
+        if ntype == 7 and not sps:
+            sps = nal
+        elif ntype == 8 and not pps:
+            pps = nal
+    if sps and pps:
+        return sps, pps
+
+    # 2) Fallback: AVCC (ISO/IEC 14496-15 AVCDecoderConfigurationRecord, version == 1)
+    if len(data) >= 7 and data[0] == 1:
+        pos = 5
+        num_sps = data[pos] & 0x1F
+        pos += 1
+        for _ in range(num_sps):
+            if pos + 2 > len(data):
+                return sps, pps
+            slen = struct.unpack_from(">H", data, pos)[0]
+            pos += 2
+            if pos + slen > len(data):
+                return sps, pps
+            if not sps and slen > 0:
+                sps = data[pos : pos + slen]
+            pos += slen
+        if pos < len(data):
+            num_pps = data[pos]
+            pos += 1
+            for _ in range(num_pps):
+                if pos + 2 > len(data):
+                    break
+                plen = struct.unpack_from(">H", data, pos)[0]
+                pos += 2
+                if pos + plen > len(data):
+                    break
+                if not pps and plen > 0:
+                    pps = data[pos : pos + plen]
+                pos += plen
+    return sps, pps
+
+
+def codec_mime_from_sps(sps: bytes) -> str:
+    """Build RFC 6381 avc1.XXXXXX codec string from an H.264 SPS NAL payload."""
+    if len(sps) >= 4:
+        return f"avc1.{sps[1]:02X}{sps[2]:02X}{sps[3]:02X}"
+    return "avc1.42E01F"
+
+
+def _avcc_packet_to_annexb(data: bytes) -> bytes | None:
+    """Convert 4-byte length-prefixed AVCC packet to Annex-B if valid, else return None."""
+    n = len(data)
+    if n < 5:
+        return None
+    pos = 0
+    parts: list[bytes] = []
+    while pos + 4 <= n:
+        nal_len = struct.unpack_from(">I", data, pos)[0]
+        pos += 4
+        if nal_len == 0 or pos + nal_len > n:
+            return None
+        parts.append(b"\x00\x00\x00\x01")
+        parts.append(data[pos : pos + nal_len])
+        pos += nal_len
+    if pos != n or not parts:
+        return None
+    return b"".join(parts)
+
+
+def ensure_annexb_access_unit(
+    raw: bytes,
+    is_keyframe: bool,
+    sps: bytes,
+    pps: bytes,
+) -> tuple[bytes, bool]:
+    """Ensure raw H.264 packet is Annex-B and prepend SPS+PPS to every IDR keyframe."""
+    if not raw:
+        return b"", False
+
+    annexb = raw
+    has_start_code = raw.startswith(b"\x00\x00\x01") or raw.startswith(b"\x00\x00\x00\x01")
+    if not has_start_code:
+        converted = _avcc_packet_to_annexb(raw)
+        if converted is not None:
+            annexb = converted
+
+    has_sps = False
+    has_pps = False
+    has_idr = False
+    for nal in iter_annexb_nals(annexb):
+        ntype = nal[0] & 0x1F
+        if ntype == 7:
+            has_sps = True
+        elif ntype == 8:
+            has_pps = True
+        elif ntype == 5:
+            has_idr = True
+
+    actual_kf = bool(is_keyframe or has_idr)
+    if actual_kf and (not has_sps or not has_pps) and sps and pps:
+        prefix = bytearray()
+        if not has_sps:
+            prefix.extend(b"\x00\x00\x00\x01")
+            prefix.extend(sps)
+        if not has_pps:
+            prefix.extend(b"\x00\x00\x00\x01")
+            prefix.extend(pps)
+        prefix.extend(annexb)
+        annexb = bytes(prefix)
+
+    return annexb, actual_kf
+
+
 def moof_is_keyframe(fragment: bytes) -> bool:
     """Inspect MP4 moof->traf->(tfhd/trun) sample flags to detect an IDR keyframe."""
     for n1, _, b1 in _iter_mp4_boxes(fragment):
@@ -319,6 +459,8 @@ class H264Fmp4Encoder:
         self.is_hardware = False
         self.init_segment = b""
         self.codec_mime = "avc1.42E01F"
+        self._sps = b""
+        self._pps = b""
         self._start_ts: float | None = None
         self._last_pts = -1
         self._last_mux_dts = -1
@@ -362,6 +504,26 @@ class H264Fmp4Encoder:
 
         raise RuntimeError(f"Could not initialize any H.264 encoder: {last_err}")
 
+    def _refresh_sps_pps(self, pkt_bytes: bytes) -> None:
+        if not self._sps or not self._pps:
+            extradata = b""
+            if self._stream is not None and self._stream.codec_context.extradata:
+                extradata = bytes(self._stream.codec_context.extradata)
+            if extradata:
+                s, p = extract_sps_pps(extradata)
+                if s and not self._sps:
+                    self._sps = s
+                if p and not self._pps:
+                    self._pps = p
+        if pkt_bytes and (not self._sps or not self._pps):
+            s, p = extract_sps_pps(pkt_bytes)
+            if s and not self._sps:
+                self._sps = s
+            if p and not self._pps:
+                self._pps = p
+        if self._sps:
+            self.codec_mime = codec_mime_from_sps(self._sps)
+
     def _split_emitted(self, raw: bytes) -> tuple[bytes | None, list[tuple[bool, bytes]]]:
         """Split raw muxer bytes into optional init segment (ftyp+moov) and moof+mdat fragments."""
         new_init: bytes | None = None
@@ -393,23 +555,24 @@ class H264Fmp4Encoder:
 
         if init_parts and not self.init_segment:
             self.init_segment = b"".join(init_parts)
-            self.codec_mime = extract_avc_codec_mime(self.init_segment)
+            if not self._sps:
+                self.codec_mime = extract_avc_codec_mime(self.init_segment)
             new_init = self.init_segment
 
         return new_init, fragments
 
-    def encode_bgr(
+    def encode_bgr_with_raw(
         self,
         bgr_image,
         force_keyframe: bool = False,
         now: float | None = None,
-    ) -> tuple[bytes | None, list[tuple[bool, bytes]]]:
-        """Encode one BGR24 ndarray frame and return (new_init_seg_or_None, [(is_kf, moof_mdat), ...])."""
+    ) -> tuple[bytes | None, list[tuple[bool, bytes]], list[tuple[bool, int, bytes]]]:
+        """Encode one BGR24 frame -> (fmp4_init, fmp4_frags, raw_annexb_units[(is_kf, ts_us, au)])."""
         import av
         from av.video.frame import PictureType
 
         if self._container is None or self._stream is None:
-            return None, []
+            return None, [], []
 
         ts = time.monotonic() if now is None else now
         if self._start_ts is None:
@@ -428,6 +591,7 @@ class H264Fmp4Encoder:
             frame.pict_type = PictureType.I
         self._frame_count += 1
 
+        raw_units: list[tuple[bool, int, bytes]] = []
         for pkt in self._stream.encode(frame):
             pkt.time_base = self.time_base
             if pkt.pts is None or pkt.pts <= self._last_mux_dts:
@@ -435,10 +599,38 @@ class H264Fmp4Encoder:
             pkt.dts = pkt.pts
             pkt.duration = self.frame_duration
             self._last_mux_dts = pkt.dts
+
+            raw_bytes = bytes(pkt)
+            self._refresh_sps_pps(raw_bytes)
+            au_bytes, actual_kf = ensure_annexb_access_unit(
+                raw_bytes,
+                bool(pkt.is_keyframe),
+                self._sps,
+                self._pps,
+            )
+            if au_bytes:
+                ts_us = int(round(pkt.pts * 1_000_000 / 90000))
+                raw_units.append((actual_kf, ts_us, au_bytes))
+
             self._container.mux(pkt)
 
         raw = self._sink.take()
-        return self._split_emitted(raw)
+        new_init, frags = self._split_emitted(raw)
+        return new_init, frags, raw_units
+
+    def encode_bgr(
+        self,
+        bgr_image,
+        force_keyframe: bool = False,
+        now: float | None = None,
+    ) -> tuple[bytes | None, list[tuple[bool, bytes]]]:
+        """Encode one BGR24 ndarray frame and return (new_init_seg_or_None, [(is_kf, moof_mdat), ...])."""
+        new_init, frags, _ = self.encode_bgr_with_raw(
+            bgr_image,
+            force_keyframe=force_keyframe,
+            now=now,
+        )
+        return new_init, frags
 
     def close(self) -> None:
         container = self._container

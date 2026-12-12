@@ -214,7 +214,6 @@ class Daemon:
             elif cmd == "streaming":
                 active = bool(msg.get("active", False))
                 self.streaming_active = active
-                self.keepalive.set_active(active and self.link is not None)
                 if power is not None:
                     power.set_streaming_mode(active)
             elif cmd == "options":
@@ -522,8 +521,7 @@ class Daemon:
             dsu.set_battery(self.battery)
             dsu.start()
             self.dsu = dsu
-            if self.streaming_active:
-                self.keepalive.set_active(True)
+            self.keepalive.set_active(True)
             threading.Thread(target=self._read_deck, args=(link, deck, latest), daemon=True,
                              name="deck-reader").start()
             self.stats_since = time.monotonic()
@@ -612,9 +610,10 @@ class Daemon:
             if qam and raw_steam:
                 steam_chord_used = True
 
-            # Brightness control chords: (⋯ + Left Stick ↑/↓) or (STEAM + Left Stick ↑/↓)
-            in_qam_bri = qam and qam_ours and (qam_chord_used or abs(raw_ly) > BRIGHTNESS_DEADZONE)
-            in_steam_bri = raw_steam and not qam and (steam_chord_used or abs(raw_ly) > BRIGHTNESS_DEADZONE)
+            # Brightness control chords (⋯/STEAM + Left Stick ↑/↓) only apply while streaming
+            bri_enabled = self.streaming_active
+            in_qam_bri = bri_enabled and qam and qam_ours and (qam_chord_used or abs(raw_ly) > BRIGHTNESS_DEADZONE)
+            in_steam_bri = bri_enabled and raw_steam and not qam and (steam_chord_used or abs(raw_ly) > BRIGHTNESS_DEADZONE)
             if in_qam_bri:
                 qam_chord_used = True
             if in_steam_bri:
@@ -638,20 +637,26 @@ class Daemon:
                 last_bri_tick = 0.0
                 last_bri_pct = -1
 
-            # Hold back STEAM (Xbox Guide) while held so STEAM+Stick never triggers Windows Game Bar;
-            # quick tap without stick movement still forwards a clean Guide button pulse to the host.
-            if raw_steam:
-                state.steam = False
-            elif steam_down_at is not None:
-                if not steam_chord_used and (now - steam_down_at) <= STEAM_TAP_MAX:
-                    steam_tap_until = now + STEAM_TAP_PULSE
+            # While streaming, hold back STEAM (Xbox Guide) so STEAM+Stick adjusts brightness
+            # without popping Windows Game Bar; quick tap still forwards Guide. Outside streaming
+            # (normal AOD ring mode), pass STEAM straight through like stock Deck Controller.
+            if bri_enabled:
+                if raw_steam:
+                    state.steam = False
+                elif steam_down_at is not None:
+                    if not steam_chord_used and (now - steam_down_at) <= STEAM_TAP_MAX:
+                        steam_tap_until = now + STEAM_TAP_PULSE
+                    steam_down_at = None
+                    steam_chord_used = False
+                if steam_tap_until is not None:
+                    if now < steam_tap_until:
+                        state.steam = True
+                    else:
+                        steam_tap_until = None
+            else:
                 steam_down_at = None
                 steam_chord_used = False
-            if steam_tap_until is not None:
-                if now < steam_tap_until:
-                    state.steam = True
-                else:
-                    steam_tap_until = None
+                steam_tap_until = None
 
             state.qam = qam and not qam_ours
             latest.update(state)

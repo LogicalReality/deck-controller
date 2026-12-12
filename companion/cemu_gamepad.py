@@ -286,7 +286,7 @@ def choose_codec_interactive(
                 "enabled": True,
                 "title": f"H.264 por GPU - {probe.label} [{probe.encoder_name}] (Recomendado)",
                 "desc1": f"{res_txt} | ~{mbps:.0f} Mbps Wi-Fi | Usa el chip de video de tu GPU (menor carga de CPU).",
-                "desc2": "Decodificacion por hardware en la Steam Deck: mas fluido, menos calor y menos bateria.",
+                "desc2": "WebCodecs baja latencia + decodificacion GPU en Steam Deck (mas fluido, menos calor y bateria).",
             },
             {
                 "codec": "mjpeg",
@@ -433,27 +433,53 @@ class FrameStore:
 
 
 class H264StreamStore:
-    """Thread-safe fMP4 init-segment & fragment ring buffer for MSE H.264 clients."""
+    """Thread-safe ring buffer for both raw Annex-B (/stream.h264 WebCodecs) and fMP4 (/stream.mp4 MSE)."""
 
     def __init__(self, maxlen: int = 120):
         self._cond = threading.Condition()
         self._init_segment: bytes = b""
         self._codec_mime: str = "avc1.42E01F"
+        self._width: int = 1280
+        self._height: int = 720
         self._ring: deque[tuple[int, bool, bytes]] = deque(maxlen=maxlen)
         self._seq = 0
+        self._raw_ring: deque[tuple[int, bool, int, bytes]] = deque(maxlen=maxlen)
+        self._raw_seq = 0
+        self._raw_ready = False
         self._closed = False
         self.keyframe_event = threading.Event()
 
     def set_init(self, init_segment: bytes, codec_mime: str) -> None:
         with self._cond:
             self._init_segment = init_segment
-            self._codec_mime = codec_mime or "avc1.42E01F"
+            if codec_mime:
+                self._codec_mime = codec_mime
             self._cond.notify_all()
 
     def append_fragment(self, is_keyframe: bool, chunk: bytes) -> None:
         with self._cond:
             self._seq += 1
             self._ring.append((self._seq, bool(is_keyframe), chunk))
+            self._cond.notify_all()
+
+    def append_raw_unit(
+        self,
+        is_keyframe: bool,
+        ts_us: int,
+        au_bytes: bytes,
+        codec_mime: str,
+        width: int,
+        height: int,
+    ) -> None:
+        with self._cond:
+            if codec_mime:
+                self._codec_mime = codec_mime
+            if width > 0 and height > 0:
+                self._width = int(width)
+                self._height = int(height)
+            self._raw_ready = True
+            self._raw_seq += 1
+            self._raw_ring.append((self._raw_seq, bool(is_keyframe), int(ts_us), au_bytes))
             self._cond.notify_all()
 
     def request_keyframe(self) -> None:
@@ -463,6 +489,8 @@ class H264StreamStore:
         with self._cond:
             self._init_segment = b""
             self._ring.clear()
+            self._raw_ring.clear()
+            self._raw_ready = False
             self._cond.notify_all()
 
     def close(self) -> None:
@@ -479,6 +507,62 @@ class H264StreamStore:
                     break
                 self._cond.wait(timeout=min(0.25, rem))
             return self._init_segment, self._codec_mime, self._closed
+
+    def wait_raw_ready(self, timeout: float = 5.0) -> tuple[str, int, int, bool]:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not self._closed and not self._raw_ready:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=min(0.25, rem))
+            if self._closed or not self._raw_ready:
+                return "", 0, 0, self._closed
+            return self._codec_mime, self._width, self._height, False
+
+    def wait_raw_units(
+        self,
+        last_seq: int,
+        need_keyframe: bool,
+        timeout: float = 1.5,
+    ) -> tuple[list[tuple[int, bool, int, bytes]], bool, bool]:
+        """Return (raw_units[(seq, is_kf, ts_us, au)], resynced_needs_kf, closed)."""
+        with self._cond:
+            if not self._closed:
+                ready = [item for item in self._raw_ring if item[0] > last_seq]
+                if need_keyframe:
+                    ready = [item for item in ready if item[1]]
+                if not ready:
+                    self._cond.wait(timeout=timeout)
+            if self._closed:
+                return [], need_keyframe, True
+
+            items = list(self._raw_ring)
+            if not items:
+                return [], need_keyframe, False
+
+            if need_keyframe:
+                kf_idx = -1
+                for i, (seq, is_kf, _, _) in enumerate(items):
+                    if is_kf and seq > last_seq:
+                        kf_idx = i
+                if kf_idx == -1:
+                    return [], True, False
+                return items[kf_idx:], False, False
+
+            oldest_seq = items[0][0]
+            if last_seq < oldest_seq - 1:
+                kf_idx = -1
+                for i, (_, is_kf, _, _) in enumerate(items):
+                    if is_kf:
+                        kf_idx = i
+                if kf_idx != -1:
+                    return items[kf_idx:], False, False
+                self.keyframe_event.set()
+                return [], True, False
+
+            out = [item for item in items if item[0] > last_seq]
+            return out, False, False
 
     def wait_fragments(
         self,
@@ -542,13 +626,68 @@ def start_mjpeg_server(
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Expose-Headers", "X-Video-Codec")
+            self.send_header(
+                "Access-Control-Expose-Headers",
+                "X-Video-Codec, X-Video-Width, X-Video-Height",
+            )
 
         def do_OPTIONS(self):
             self.send_response(204)
             self._send_cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _serve_raw_h264_stream(self):
+            if h264_store is None:
+                self.send_response(404)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+            except OSError:
+                pass
+
+            h264_store.request_keyframe()
+            codec_mime, width, height, closed = h264_store.wait_raw_ready(timeout=5.0)
+            if closed or not codec_mime:
+                self.send_response(503)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            self.send_response(200)
+            self._send_cors()
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-Video-Codec", codec_mime)
+            self.send_header("X-Video-Width", str(width))
+            self.send_header("X-Video-Height", str(height))
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            h264_store.request_keyframe()
+            last_seq = 0
+            need_kf = True
+            while True:
+                units, need_kf, closed = h264_store.wait_raw_units(last_seq, need_kf, timeout=1.5)
+                if closed:
+                    break
+                if not units:
+                    continue
+                try:
+                    for seq, is_kf, ts_us, au in units:
+                        hdr = struct.pack(">BQI", 1 if is_kf else 0, ts_us, len(au))
+                        self.wfile.write(hdr + au)
+                        last_seq = seq
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    break
 
         def _serve_h264_stream(self):
             if h264_store is None:
@@ -616,6 +755,10 @@ def start_mjpeg_server(
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if path == "/stream.h264":
+                self._serve_raw_h264_stream()
                 return
 
             if path == "/stream.mp4":
@@ -822,7 +965,10 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 68)
     print(f"  Steam Deck IPv4 : {deck_ip}")
     print(f"  Cemu DSU Server : {deck_ip}:{DSU_PORT}  (Cemu -> Options -> Input / DSU)")
-    print(f"  Local Stream    : {stream_url}")
+    if selected_codec == "h264":
+        print(f"  Local Stream    : http://{local_ip}:{args.port}/stream.h264 (WebCodecs) | /stream.mp4 (fallback)")
+    else:
+        print(f"  Local Stream    : {stream_url}")
     print(f"  Stream Profile  : {profile_str}")
     print(f"  Touch UDP Port  : {args.touch_port}/UDP")
     print(f"  Touch Mode      : {'fallback cursor' if args.fallback_cursor else 'background PostMessageW'}")
@@ -906,6 +1052,7 @@ def main(argv: list[str] | None = None) -> int:
                     encoder_name=encoder_name,
                     on_init_segment=h264_store.set_init if selected_codec == "h264" else None,
                     keyframe_event=h264_store.keyframe_event if selected_codec == "h264" else None,
+                    on_raw_h264=h264_store.append_raw_unit if selected_codec == "h264" else None,
                 )
             except Exception as exc:
                 if not stop_event.is_set():

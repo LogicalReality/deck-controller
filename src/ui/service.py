@@ -1454,9 +1454,9 @@ QUICKACCESS_JS = r"""
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V20__) return "already";
+  if (window.__XBOX_LINK_BP_V21__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V20__ = true;
+  window.__XBOX_LINK_BP_V21__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -1494,7 +1494,7 @@ BIGPICTURE_JS = r"""
       user-select: none;
     }
     #xl-gp-overlay-v16.visible { display: flex; }
-    #xl-gp-video-v16, #xl-gp-h264-v18 {
+    #xl-gp-video-v16, #xl-gp-h264-v18, #xl-gp-canvas-v21 {
       width: 100%;
       height: 100%;
       object-fit: contain;
@@ -2120,6 +2120,7 @@ BIGPICTURE_JS = r"""
   gpOverlay.id = "xl-gp-overlay-v16";
   gpOverlay.innerHTML = `
     <img id="xl-gp-video-v16" style="width:100%;height:100%;object-fit:contain;" draggable="false" alt="" />
+    <canvas id="xl-gp-canvas-v21" style="width:100%;height:100%;object-fit:contain;display:none;"></canvas>
     <video id="xl-gp-h264-v18" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;display:none;"></video>
     <div id="xl-gp-osd-v17">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -2131,6 +2132,7 @@ BIGPICTURE_JS = r"""
     </div>
   `;
   const gpImg = gpOverlay.querySelector("#xl-gp-video-v16");
+  const gpCanvas = gpOverlay.querySelector("#xl-gp-canvas-v21");
   const gpVideo = gpOverlay.querySelector("#xl-gp-h264-v18");
   const gpOsd = gpOverlay.querySelector("#xl-gp-osd-v17");
   const gpOsdFill = gpOverlay.querySelector("#xl-gp-osd-fill-v17");
@@ -2138,6 +2140,8 @@ BIGPICTURE_JS = r"""
   let gpVisible = false;
   let gpLoadedVer = -1;
   let gpActiveCodec = "mjpeg";
+  let gpH264Mode = "none";
+  let gpWebCodecsFailed = false;
   let gpRetryTimer = null;
   let gpOsdTimer = null;
   let gpLastBriVer = -1;
@@ -2147,7 +2151,9 @@ BIGPICTURE_JS = r"""
   let gpLastCoords = null;
   let gpMseAbort = null;
   let gpMseObjUrl = null;
+  let gpDecoder = null;
   let gpMseRunId = 0;
+  window.__xlGpStats = { mode: "none", codec: "", frames: 0, queue: 0 };
 
   function showGpBrightnessOsd(pct) {
     const p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
@@ -2163,9 +2169,14 @@ BIGPICTURE_JS = r"""
 
   function stopGpH264() {
     gpMseRunId++;
+    gpH264Mode = "none";
     if (gpMseAbort) {
       try { gpMseAbort.abort(); } catch (e) {}
       gpMseAbort = null;
+    }
+    if (gpDecoder) {
+      try { if (gpDecoder.state !== "closed") gpDecoder.close(); } catch (e) {}
+      gpDecoder = null;
     }
     gpVideo.onerror = null;
     try { gpVideo.pause(); } catch (e) {}
@@ -2188,11 +2199,225 @@ BIGPICTURE_JS = r"""
     }, 1000);
   }
 
-  function startGpH264(ver) {
+  function startGpWebCodecs(ver) {
+    if (
+      gpWebCodecsFailed ||
+      typeof window.VideoDecoder !== "function" ||
+      typeof window.EncodedVideoChunk !== "function"
+    ) {
+      startGpH264Mse(ver);
+      return;
+    }
     stopGpH264();
     const runId = gpMseRunId;
     const ctrl = new AbortController();
     gpMseAbort = ctrl;
+    const url = API + "/gamepad/stream.h264?v=" + encodeURIComponent(String(ver)) + "&t=" + Date.now();
+
+    function fallbackToMse() {
+      if (runId !== gpMseRunId || !gpVisible) return;
+      gpWebCodecsFailed = true;
+      startGpH264Mse(ver);
+    }
+
+    fetch(url, { signal: ctrl.signal }).then(async (resp) => {
+      if (runId !== gpMseRunId || !gpVisible) return;
+      if (resp.status === 404 || !resp.body) {
+        fallbackToMse();
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error("raw_h264_http_" + resp.status);
+      }
+
+      const codecStr = resp.headers.get("X-Video-Codec") || "avc1.42E01F";
+      const initW = Math.max(320, parseInt(resp.headers.get("X-Video-Width") || "1280", 10) || 1280);
+      const initH = Math.max(180, parseInt(resp.headers.get("X-Video-Height") || "720", 10) || 720);
+
+      let chosenCfg = null;
+      for (const hwPref of ["prefer-hardware", "no-preference"]) {
+        const cfg = {
+          codec: codecStr,
+          codedWidth: initW,
+          codedHeight: initH,
+          hardwareAcceleration: hwPref,
+          optimizeForLatency: true,
+        };
+        try {
+          const sup = await VideoDecoder.isConfigSupported(cfg);
+          if (sup && sup.supported) {
+            chosenCfg = cfg;
+            break;
+          }
+        } catch (e) {}
+      }
+      if (runId !== gpMseRunId || !gpVisible) return;
+      if (!chosenCfg) {
+        try { ctrl.abort(); } catch (e) {}
+        fallbackToMse();
+        return;
+      }
+
+      gpVideo.style.display = "none";
+      gpImg.style.display = "none";
+      gpCanvas.style.display = "block";
+      if (gpCanvas.width !== initW || gpCanvas.height !== initH) {
+        gpCanvas.width = initW;
+        gpCanvas.height = initH;
+      }
+      gpH264Mode = "webcodecs";
+      const ctx = gpCanvas.getContext("2d", { alpha: false, desynchronized: true });
+      if (!ctx) {
+        fallbackToMse();
+        return;
+      }
+
+      let decodedFrames = 0;
+      window.__xlGpStats = { mode: "webcodecs", codec: codecStr, frames: 0, queue: 0 };
+
+      let decoder;
+      try {
+        decoder = new VideoDecoder({
+          output(frame) {
+            try {
+              if (runId !== gpMseRunId || !gpVisible) return;
+              const fw = frame.displayWidth || frame.codedWidth || initW;
+              const fh = frame.displayHeight || frame.codedHeight || initH;
+              if (gpCanvas.width !== fw || gpCanvas.height !== fh) {
+                gpCanvas.width = fw;
+                gpCanvas.height = fh;
+              }
+              ctx.drawImage(frame, 0, 0, fw, fh);
+              decodedFrames++;
+              window.__xlGpStats.frames = decodedFrames;
+            } finally {
+              try { frame.close(); } catch (e) {}
+            }
+          },
+          error() {
+            if (runId !== gpMseRunId || !gpVisible) return;
+            if (decodedFrames === 0) {
+              fallbackToMse();
+            } else {
+              stopGpH264();
+              scheduleGpRetry();
+            }
+          },
+        });
+        decoder.configure(chosenCfg);
+        gpDecoder = decoder;
+      } catch (e) {
+        fallbackToMse();
+        return;
+      }
+
+      let acc = new Uint8Array(65536);
+      let accLen = 0;
+      let gotKey = false;
+      const reader = resp.body.getReader();
+
+      function ensureCap(needed) {
+        if (needed <= acc.byteLength) return;
+        let cap = acc.byteLength;
+        while (cap < needed) cap *= 2;
+        const grown = new Uint8Array(cap);
+        grown.set(acc.subarray(0, accLen), 0);
+        acc = grown;
+      }
+
+      (function readLoop() {
+        reader.read().then(({ value, done }) => {
+          if (runId !== gpMseRunId || !gpVisible) {
+            try { reader.cancel(); } catch (e) {}
+            return;
+          }
+          if (done) {
+            stopGpH264();
+            scheduleGpRetry();
+            return;
+          }
+          if (value && value.byteLength > 0) {
+            ensureCap(accLen + value.byteLength);
+            acc.set(value, accLen);
+            accLen += value.byteLength;
+
+            let off = 0;
+            const view = new DataView(acc.buffer, acc.byteOffset, accLen);
+            while (accLen - off >= 13) {
+              const flags = view.getUint8(off);
+              const tsHi = view.getUint32(off + 1, false);
+              const tsLo = view.getUint32(off + 5, false);
+              const plen = view.getUint32(off + 9, false);
+              if (plen === 0 || plen > 4 * 1024 * 1024) {
+                try { reader.cancel(); } catch (e) {}
+                stopGpH264();
+                scheduleGpRetry();
+                return;
+              }
+              if (accLen - off < 13 + plen) break;
+
+              const isKey = (flags & 1) !== 0;
+              const tsUs = tsHi * 4294967296 + tsLo;
+              const payload = acc.subarray(off + 13, off + 13 + plen);
+              off += 13 + plen;
+
+              if (!decoder || decoder.state !== "configured") break;
+              window.__xlGpStats.queue = decoder.decodeQueueSize;
+              if (decoder.decodeQueueSize > 6 && !isKey) {
+                gotKey = false;
+                continue;
+              }
+              if (!gotKey) {
+                if (!isKey) continue;
+                gotKey = true;
+              }
+              try {
+                decoder.decode(new EncodedVideoChunk({
+                  type: isKey ? "key" : "delta",
+                  timestamp: tsUs,
+                  data: payload,
+                }));
+              } catch (e) {
+                gotKey = false;
+                if (decodedFrames === 0) {
+                  try { reader.cancel(); } catch (e2) {}
+                  fallbackToMse();
+                  return;
+                }
+              }
+            }
+            if (off > 0) {
+              if (off < accLen) {
+                acc.copyWithin(0, off, accLen);
+              }
+              accLen -= off;
+            }
+          }
+          readLoop();
+        }).catch(() => {
+          if (runId === gpMseRunId && gpVisible) {
+            stopGpH264();
+            scheduleGpRetry();
+          }
+        });
+      })();
+    }).catch(() => {
+      if (runId === gpMseRunId && gpVisible) {
+        stopGpH264();
+        scheduleGpRetry();
+      }
+    });
+  }
+
+  function startGpH264Mse(ver) {
+    stopGpH264();
+    const runId = gpMseRunId;
+    const ctrl = new AbortController();
+    gpMseAbort = ctrl;
+    gpCanvas.style.display = "none";
+    gpImg.style.display = "none";
+    gpVideo.style.display = "block";
+    gpH264Mode = "mse";
     const url = API + "/gamepad/stream.mp4?v=" + encodeURIComponent(String(ver)) + "&t=" + Date.now();
 
     fetch(url, { signal: ctrl.signal }).then((resp) => {
@@ -2201,6 +2426,7 @@ BIGPICTURE_JS = r"""
         throw new Error("mse_unavailable");
       }
       const codecStr = resp.headers.get("X-Video-Codec") || "avc1.42E01F";
+      window.__xlGpStats = { mode: "mse", codec: codecStr, frames: 0, queue: 0 };
       const mime = 'video/mp4; codecs="' + codecStr + '"';
       if (!MediaSource.isTypeSupported(mime)) {
         throw new Error("codec_unsupported");
@@ -2379,18 +2605,20 @@ BIGPICTURE_JS = r"""
       clearTimeout(gpRetryTimer);
       gpRetryTimer = null;
     }
+    if (gpLoadedVer !== ver) gpWebCodecsFailed = false;
     gpLoadedVer = ver;
     gpActiveCodec = (codec === "h264") ? "h264" : "mjpeg";
     if (gpActiveCodec === "h264") {
       gpImg.src = "";
       gpImg.removeAttribute("src");
       gpImg.style.display = "none";
-      gpVideo.style.display = "block";
-      startGpH264(ver);
+      startGpWebCodecs(ver);
     } else {
       stopGpH264();
+      gpCanvas.style.display = "none";
       gpVideo.style.display = "none";
       gpImg.style.display = "block";
+      window.__xlGpStats = { mode: "mjpeg", codec: "mjpeg", frames: 0, queue: 0 };
       gpImg.src = API + "/gamepad/stream.mjpg?v=" + encodeURIComponent(String(ver)) + "&t=" + Date.now();
     }
   }
@@ -2401,11 +2629,17 @@ BIGPICTURE_JS = r"""
   };
 
   function computeGpNormCoords(e) {
-    const mediaEl = (gpActiveCodec === "h264") ? gpVideo : gpImg;
+    const mediaEl = (gpActiveCodec === "h264")
+      ? ((gpH264Mode === "webcodecs") ? gpCanvas : gpVideo)
+      : gpImg;
     const rect = mediaEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const nw = (gpActiveCodec === "h264") ? (gpVideo.videoWidth || 1280) : (gpImg.naturalWidth || 1280);
-    const nh = (gpActiveCodec === "h264") ? (gpVideo.videoHeight || 720) : (gpImg.naturalHeight || 720);
+    const nw = (gpActiveCodec === "h264")
+      ? ((gpH264Mode === "webcodecs") ? (gpCanvas.width || 1280) : (gpVideo.videoWidth || 1280))
+      : (gpImg.naturalWidth || 1280);
+    const nh = (gpActiveCodec === "h264")
+      ? ((gpH264Mode === "webcodecs") ? (gpCanvas.height || 720) : (gpVideo.videoHeight || 720))
+      : (gpImg.naturalHeight || 720);
     if (nw <= 0 || nh <= 0) return null;
     const elemAspect = rect.width / rect.height;
     const imgAspect = nw / nh;
@@ -3070,14 +3304,17 @@ BIGPICTURE_JS = r"""
         gpLastCoords = null;
         if (pt) sendGpTouch("up", pt);
       }
-      if (gpVisible || gpLoadedVer !== -1 || gpImg.getAttribute("src") || gpMseAbort) {
+      if (gpVisible || gpLoadedVer !== -1 || gpImg.getAttribute("src") || gpMseAbort || gpDecoder) {
         gpVisible = false;
         gpLoadedVer = -1;
+        gpWebCodecsFailed = false;
         if (gpRetryTimer) {
           clearTimeout(gpRetryTimer);
           gpRetryTimer = null;
         }
         stopGpH264();
+        gpCanvas.style.display = "none";
+        gpVideo.style.display = "none";
         gpImg.src = "";
         gpImg.removeAttribute("src");
         gpOverlay.classList.remove("visible");
@@ -3185,10 +3422,10 @@ BIGPICTURE_JS = r"""
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V20__;
+    delete window.__XBOX_LINK_BP_V21__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v20";
+  return "installed_bp_v21";
 })()
 """
 
@@ -3325,7 +3562,7 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
             if body:
                 self.wfile.write(body)
 
-        def _proxy_gamepad_stream(self):
+        def _proxy_gamepad_stream(self, req_path: str):
             with mgr.lock:
                 active = mgr.gamepad_active
                 stream_url = mgr.gamepad_stream_url
@@ -3339,9 +3576,14 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 return
             host = parsed.hostname
             port = parsed.port or 80
-            target_path = parsed.path or "/"
-            if parsed.query:
-                target_path += "?" + parsed.query
+            if req_path == "/gamepad/stream.h264":
+                target_path = "/stream.h264"
+            elif req_path == "/gamepad/stream.mp4":
+                target_path = "/stream.mp4"
+            else:
+                target_path = parsed.path or "/"
+                if parsed.query:
+                    target_path += "?" + parsed.query
 
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -3362,21 +3604,39 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                         pass
                 conn.request("GET", target_path)
                 resp = conn.getresponse()
+                if resp.status == 404:
+                    self._reply(404)
+                    return
                 if resp.status != 200:
                     self._reply(502)
                     return
 
-                default_ctype = "video/mp4" if target_path.split("?", 1)[0].endswith(".mp4") else "multipart/x-mixed-replace; boundary=frame"
+                clean_target = target_path.split("?", 1)[0]
+                if clean_target.endswith(".h264"):
+                    default_ctype = "application/octet-stream"
+                elif clean_target.endswith(".mp4"):
+                    default_ctype = "video/mp4"
+                else:
+                    default_ctype = "multipart/x-mixed-replace; boundary=frame"
                 ctype = resp.getheader("Content-Type") or default_ctype
                 vcodec = resp.getheader("X-Video-Codec")
+                vwidth = resp.getheader("X-Video-Width")
+                vheight = resp.getheader("X-Video-Height")
                 self.send_response(200)
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Expose-Headers", "X-Video-Codec")
+                self.send_header(
+                    "Access-Control-Expose-Headers",
+                    "X-Video-Codec, X-Video-Width, X-Video-Height",
+                )
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.send_header("Pragma", "no-cache")
                 self.send_header("Content-Type", ctype)
                 if vcodec:
                     self.send_header("X-Video-Codec", vcodec)
+                if vwidth:
+                    self.send_header("X-Video-Width", vwidth)
+                if vheight:
+                    self.send_header("X-Video-Height", vheight)
                 self.send_header("Connection", "close")
                 self.end_headers()
                 headers_sent = True
@@ -3417,8 +3677,8 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 self._reply(200, b"ok")
             elif path == "/state":
                 self._reply(200, json.dumps(mgr.snapshot()).encode(), "application/json")
-            elif path in ("/gamepad/stream.mjpg", "/gamepad/stream.mp4"):
-                self._proxy_gamepad_stream()
+            elif path in ("/gamepad/stream.mjpg", "/gamepad/stream.mp4", "/gamepad/stream.h264"):
+                self._proxy_gamepad_stream(path)
             elif path == "/cover.jpg":
                 if os.path.exists(COVER_PATH):
                     try:

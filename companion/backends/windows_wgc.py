@@ -240,6 +240,7 @@ class WindowsWgcBackend(GamePadBackend):
         encoder_name: str | None = None,
         on_init_segment: Callable[[bytes, str], None] | None = None,
         keyframe_event: threading.Event | None = None,
+        on_raw_h264: Callable[[bool, int, bytes, str, int, int], None] | None = None,
     ) -> None:
         import cv2
 
@@ -274,7 +275,14 @@ class WindowsWgcBackend(GamePadBackend):
         mailbox = _LatestFrameBox()
 
         def _emit_h264(bgr_img, want_kf: bool, ts: float):
-            new_init, frags = h264_enc.encode_bgr(bgr_img, force_keyframe=want_kf, now=ts)
+            new_init, frags, raw_units = h264_enc.encode_bgr_with_raw(
+                bgr_img,
+                force_keyframe=want_kf,
+                now=ts,
+            )
+            if on_raw_h264 is not None:
+                for is_kf, ts_us, au_bytes in raw_units:
+                    on_raw_h264(is_kf, ts_us, au_bytes, h264_enc.codec_mime, target_w, target_h)
             if new_init and on_init_segment is not None:
                 on_init_segment(new_init, h264_enc.codec_mime)
             got_kf = False
@@ -284,7 +292,14 @@ class WindowsWgcBackend(GamePadBackend):
                 on_frame((is_kf, frag))
             # Flush 1-frame mov muxer pipeline immediately when a newly joined client requested a keyframe
             if want_kf and not got_kf:
-                new_init2, frags2 = h264_enc.encode_bgr(bgr_img, force_keyframe=False, now=ts + 0.002)
+                new_init2, frags2, raw_units2 = h264_enc.encode_bgr_with_raw(
+                    bgr_img,
+                    force_keyframe=False,
+                    now=ts + 0.002,
+                )
+                if on_raw_h264 is not None:
+                    for is_kf, ts_us, au_bytes in raw_units2:
+                        on_raw_h264(is_kf, ts_us, au_bytes, h264_enc.codec_mime, target_w, target_h)
                 if new_init2 and on_init_segment is not None:
                     on_init_segment(new_init2, h264_enc.codec_mime)
                 for is_kf, frag in frags2:

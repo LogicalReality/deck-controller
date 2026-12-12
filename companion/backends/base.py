@@ -37,8 +37,9 @@ class GamePadBackend(ABC):
         encoder_name: str | None = None,
         on_init_segment: Callable[[bytes, str], None] | None = None,
         keyframe_event: threading.Event | None = None,
+        on_raw_h264: Callable[[bool, int, bytes, str, int, int], None] | None = None,
     ) -> None:
-        """Capture frames from `target`, encode as MJPEG or H.264 fMP4, and invoke callbacks until stopped or closed."""
+        """Capture frames from `target`, encode as MJPEG or H.264 (raw Annex-B + fMP4), and invoke callbacks."""
 
     @abstractmethod
     def inject_touch(
