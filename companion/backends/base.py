@@ -29,7 +29,9 @@ class GamePadBackend(ABC):
         on_frame: Callable[[bytes], None],
         stop_event: threading.Event,
         fps: int = 60,
-        quality: int = 78,
+        quality: int = 85,
+        width: int = 1280,
+        height: int = 720,
     ) -> None:
         """Capture frames from `target`, encode as JPEG, and invoke `on_frame` until stopped or closed."""
 

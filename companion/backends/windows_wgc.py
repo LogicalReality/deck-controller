@@ -21,8 +21,35 @@ MK_LBUTTON = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 
-TARGET_WIDTH = 854
-TARGET_HEIGHT = 480
+TARGET_WIDTH = 1280
+TARGET_HEIGHT = 720
+
+
+class _LatestFrameBox:
+    """Single-slot drop-oldest mailbox decoupling WGC capture from JPEG encoding."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._frame = None
+        self._closed = False
+
+    def put(self, frame) -> None:
+        with self._cond:
+            self._frame = frame
+            self._cond.notify()
+
+    def take(self):
+        with self._cond:
+            while self._frame is None and not self._closed:
+                self._cond.wait(timeout=0.5)
+            frame = self._frame
+            self._frame = None
+            return frame, self._closed
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
 
 
 class _RECT(ctypes.Structure):
@@ -205,19 +232,49 @@ class WindowsWgcBackend(GamePadBackend):
         on_frame: Callable[[bytes], None],
         stop_event: threading.Event,
         fps: int = 60,
-        quality: int = 78,
+        quality: int = 85,
+        width: int = TARGET_WIDTH,
+        height: int = TARGET_HEIGHT,
     ) -> None:
         import cv2
 
         hwnd = target.handle
+        target_w = max(320, int(width))
+        target_h = max(180, int(height))
         min_interval = 1.0 / float(max(1, min(120, fps)))
+        capture_gate = min_interval * 0.90  # avoid aliasing with 60 Hz vsync
         encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(10, min(100, int(quality)))]
 
         capture = self._create_capture(target)
         closed_event = threading.Event()
         capture_error: list[BaseException] = []
         control_holder: list[object] = []
-        last_sent = [0.0]
+        last_captured = [0.0]
+        mailbox = _LatestFrameBox()
+
+        def _encoder_worker():
+            prev_sig: bytes | None = None
+            while not stop_event.is_set():
+                img, closed = mailbox.take()
+                if img is None:
+                    if closed:
+                        break
+                    continue
+
+                # Skip identical frames (static menus / 30 FPS games) to save Wi-Fi & Deck CPU
+                sig = img[::16, ::16].tobytes()
+                if sig == prev_sig:
+                    continue
+                prev_sig = sig
+
+                ih, iw = img.shape[0], img.shape[1]
+                if iw != target_w or ih != target_h:
+                    interp = cv2.INTER_AREA if (iw > target_w or ih > target_h) else cv2.INTER_LINEAR
+                    img = cv2.resize(img, (target_w, target_h), interpolation=interp)
+
+                ok, encoded = cv2.imencode(".jpg", img, encode_params)
+                if ok:
+                    on_frame(encoded.tobytes())
 
         @capture.event
         def on_frame_arrived(frame, capture_control):
@@ -231,7 +288,7 @@ class WindowsWgcBackend(GamePadBackend):
                 return
 
             now = time.monotonic()
-            if (now - last_sent[0]) < min_interval:
+            if (now - last_captured[0]) < capture_gate:
                 return
 
             buf = frame.frame_buffer
@@ -254,13 +311,9 @@ class WindowsWgcBackend(GamePadBackend):
             if img.shape[1] < 32 or img.shape[0] < 32:
                 return
 
-            if img.shape[1] != TARGET_WIDTH or img.shape[0] != TARGET_HEIGHT:
-                img = cv2.resize(img, (TARGET_WIDTH, TARGET_HEIGHT), interpolation=cv2.INTER_LINEAR)
-
-            ok, encoded = cv2.imencode(".jpg", img, encode_params)
-            if ok:
-                last_sent[0] = now
-                on_frame(encoded.tobytes())
+            last_captured[0] = now
+            # Copy slice so WGC can reuse its internal frame buffer immediately
+            mailbox.put(img.copy())
 
         @capture.event
         def on_closed():
@@ -274,19 +327,25 @@ class WindowsWgcBackend(GamePadBackend):
             finally:
                 closed_event.set()
 
+        enc_thread = threading.Thread(target=_encoder_worker, daemon=True, name="mjpeg-encoder")
+        enc_thread.start()
         worker = threading.Thread(target=_capture_worker, daemon=True, name="wgc-capture")
         worker.start()
 
-        while not closed_event.wait(0.2):
-            if stop_event.is_set() or not self._user32.IsWindow(hwnd):
-                if control_holder:
-                    try:
-                        control_holder[0].stop()
-                    except Exception:
-                        pass
-                break
+        try:
+            while not closed_event.wait(0.2):
+                if stop_event.is_set() or not self._user32.IsWindow(hwnd):
+                    if control_holder:
+                        try:
+                            control_holder[0].stop()
+                        except Exception:
+                            pass
+                    break
+        finally:
+            mailbox.close()
+            worker.join(timeout=2.0)
+            enc_thread.join(timeout=2.0)
 
-        worker.join(timeout=2.0)
         if capture_error and not stop_event.is_set():
             raise capture_error[0]
 

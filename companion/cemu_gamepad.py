@@ -256,6 +256,7 @@ def start_mjpeg_server(port: int, store: FrameStore) -> ThreadingHTTPServer:
 
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
             except OSError:
                 pass
 
@@ -377,7 +378,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=DEFAULT_STREAM_PORT, help="Local MJPEG HTTP port (default: 17893)")
     parser.add_argument("--touch-port", type=int, default=DEFAULT_TOUCH_PORT, help="Local touch UDP port (default: 17894)")
     parser.add_argument("--fps", type=int, default=60, help="Target stream FPS (default: 60)")
-    parser.add_argument("--quality", type=int, default=78, help="JPEG quality 10..100 (default: 78)")
+    parser.add_argument("--quality", type=int, default=85, help="JPEG quality 10..100 (default: 85)")
+    parser.add_argument("--width", type=int, default=1280, help="Stream width in pixels (default: 1280)")
+    parser.add_argument("--height", type=int, default=720, help="Stream height in pixels (default: 720)")
     parser.add_argument("--window", default=None, help="Optional custom window title substring")
     parser.add_argument(
         "--fallback-cursor",
@@ -400,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  Steam Deck IPv4 : {deck_ip}")
     print(f"  Cemu DSU Server : {deck_ip}:{DSU_PORT}  (configure in Cemu -> Options -> Input / DSU)")
     print(f"  Local Stream    : {stream_url}")
+    print(f"  Stream Profile  : {args.width}x{args.height} @ {args.fps} FPS (JPEG Q{args.quality})")
     print(f"  Touch UDP Port  : {args.touch_port}/UDP")
     print(f"  Touch Mode      : {'fallback cursor' if args.fallback_cursor else 'background PostMessageW'}")
     print("=" * 64)
@@ -462,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
                     stop_event=stop_event,
                     fps=args.fps,
                     quality=args.quality,
+                    width=args.width,
+                    height=args.height,
                 )
             except Exception as exc:
                 if not stop_event.is_set():

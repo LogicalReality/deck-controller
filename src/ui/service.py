@@ -3108,6 +3108,7 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
 
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
             except OSError:
                 pass
 
@@ -3119,6 +3120,7 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 if conn.sock is not None:
                     try:
                         conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)
                     except OSError:
                         pass
                 conn.request("GET", target_path)
