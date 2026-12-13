@@ -142,6 +142,7 @@ class Daemon:
         self.stats_since = time.monotonic()
         self.dsu: DsuServer | None = None
         self.streaming_active = False
+        self.stream_view = "stream"
         self.keepalive = UinputKeepalive()
         self.sleep_inhibit_fd: int | None = None
         self._sleep_signal_match = None
@@ -188,8 +189,8 @@ class Daemon:
             state = "idle"
         event = dict(type="state", state=state, host=self.link_name, target=self.target,
                      hosts=connectable if not self.usb else self.hosts.items,
-                     screen_off=self.screen_off, options=self.options,
-                     profiles=profile_list())
+                     screen_off=self.screen_off, stream_view=self.stream_view,
+                     options=self.options, profiles=profile_list())
         if event != self.last_state:
             self.last_state = json.loads(json.dumps(event))  # deep copy
             self.emit(**event)
@@ -212,12 +213,22 @@ class Daemon:
             elif cmd == "forget":
                 self._forget(msg.get("address", ""))
             elif cmd == "screen":
-                self.toggle_screen()
+                view = msg.get("view")
+                if view in ("stream", "ring", "off") and self.link:
+                    self.stream_view = view
+                    self.screen_off = (view != "off")
+                    self.emit_state()
+                else:
+                    self.toggle_screen()
             elif cmd == "streaming":
                 active = bool(msg.get("active", False))
+                prev = self.streaming_active
                 self.streaming_active = active
                 if power is not None:
                     power.set_streaming_mode(active)
+                self.stream_view = ("stream" if self.screen_off else "off") if active else "stream"
+                if active != prev:
+                    self.emit_state()
             elif cmd == "options":
                 self.options.update({k: v for k, v in msg.items() if k in RUNTIME_OPTIONS})
                 if self.encoder:
@@ -311,7 +322,7 @@ class Daemon:
         signal.signal(signal.SIGTERM, lambda *_: self.stop("terminated"))
         self._setup_sleep_watch()
         self.emit(type="state", state="starting", host="", target=None, hosts=self.hosts.items,
-                  screen_off=False, options=self.options)
+                  screen_off=False, stream_view="stream", options=self.options)
         try:
             if self.usb:
                 loops = (self._stdin_loop, self._usb_loop)
@@ -337,7 +348,19 @@ class Daemon:
 
     def toggle_screen(self):
         if self.link:
-            self.screen_off = not self.screen_off
+            if self.streaming_active:
+                if not self.screen_off or self.stream_view == "off":
+                    self.stream_view = "stream"
+                    self.screen_off = True
+                elif self.stream_view == "stream":
+                    self.stream_view = "ring"
+                    self.screen_off = True
+                else:
+                    self.stream_view = "off"
+                    self.screen_off = False
+            else:
+                self.screen_off = not self.screen_off
+                self.stream_view = "stream"
         self.emit_state()
 
     def stop(self, reason: str):
@@ -564,6 +587,7 @@ class Daemon:
             link.close()
         else:
             self.screen_off = self.options["screen_off"]
+            self.stream_view = "stream" if self.screen_off else "off"
             self.emit_state()
             mac = (self.adapter.mac_bytes if (self.adapter and len(self.adapter.mac_bytes) == 6)
                    else bt_address_bytes())
@@ -586,6 +610,7 @@ class Daemon:
                 dsu.stop()
             deck.release()
             self.screen_off = False
+            self.stream_view = "stream"
             with self.link_lock:
                 self.link = None
                 self.encoder = None

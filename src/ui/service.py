@@ -211,6 +211,7 @@ class XboxLinkManager:
         self.modal_open = False
         self.hosts: list[dict] = self._load_hosts()
         self.screen_off = False
+        self.stream_view = "stream"
         self.error = ""
         self.game_title = ""
         self.game_cover_ver = 0
@@ -289,6 +290,7 @@ class XboxLinkManager:
                 "modal_open": self.modal_open,
                 "hosts": self.hosts,
                 "screen_off": self.screen_off,
+                "stream_view": self.stream_view,
                 "error": self.error,
                 "battery": pct,
                 "charging": chg,
@@ -383,6 +385,7 @@ class XboxLinkManager:
                     self.modal_open = False
                 self.error = ""
                 self.screen_off = False
+                self.stream_view = "stream"
             self._notify()
             self._start_inhibit()
             cmd = list(DAEMON_CMD) + ["--profile", "xbox_elite"]
@@ -419,6 +422,7 @@ class XboxLinkManager:
                 self.target = ""
                 self.modal_open = False
                 self.screen_off = False
+                self.stream_view = "stream"
                 self.error = ""
             self.backlight.restore()
             self._notify()
@@ -472,14 +476,22 @@ class XboxLinkManager:
         with self.lock:
             if not self.enabled or not self.screen_off:
                 return
+            if self.gamepad_active:
+                self.stream_view = "off"
             self._apply_screen_off(False)
             if self.state == "connected":
-                self._send_locked({"cmd": "screen"})
+                if self.gamepad_active:
+                    self._send_locked({"cmd": "screen", "view": "off"})
+                else:
+                    self._send_locked({"cmd": "screen"})
                 if self.cfg.get("auto_screen_off", True):
                     def _redim():
                         with self.lock:
                             if self.enabled and self.state == "connected" and not self.screen_off:
-                                self._send_locked({"cmd": "screen"})
+                                if self.gamepad_active:
+                                    self._send_locked({"cmd": "screen", "view": "stream"})
+                                else:
+                                    self._send_locked({"cmd": "screen"})
                     self.dim_timer = threading.Timer(seconds, _redim)
                     self.dim_timer.daemon = True
                     self.dim_timer.start()
@@ -521,6 +533,7 @@ class XboxLinkManager:
             if not was_active or url_changed or codec_changed:
                 changed = True
                 self.gamepad_stream_ver += 1
+                self.stream_view = "stream"
                 self.backlight.restore()
                 if self.enabled:
                     self._send_locked({"cmd": "streaming", "active": True})
@@ -528,7 +541,7 @@ class XboxLinkManager:
                     if self.dim_timer is not None:
                         self._apply_screen_off(True)
                     else:
-                        self._send_locked({"cmd": "screen"})
+                        self._send_locked({"cmd": "screen", "view": "stream"})
         if changed:
             self._notify()
             log(f"GamePad stream active ({norm_codec}): {stream_url} (touch -> {touch_host}:{touch_port})")
@@ -539,6 +552,7 @@ class XboxLinkManager:
             if self.gamepad_active or self.gamepad_stream_url:
                 changed = True
                 self.gamepad_active = False
+                self.stream_view = "stream"
                 self.gamepad_codec = "mjpeg"
                 self.gamepad_stream_url = ""
                 self.gamepad_touch_host = ""
@@ -734,6 +748,9 @@ class XboxLinkManager:
 
                     if self.state == "connected":
                         want_off = bool(ev.get("screen_off", False))
+                        sv = ev.get("stream_view")
+                        if sv in ("stream", "ring", "off"):
+                            self.stream_view = sv
                         if prev != "connected" and self.gamepad_active:
                             self._send_locked({"cmd": "streaming", "active": True})
                         if want_off and not self.screen_off:
@@ -750,10 +767,11 @@ class XboxLinkManager:
                             else:
                                 self._apply_screen_off(True)
                         elif not want_off and prev != "connected" and self.gamepad_active:
-                            self._send_locked({"cmd": "screen"})
+                            self._send_locked({"cmd": "screen", "view": "stream"})
                         elif not want_off and self.screen_off:
                             self._apply_screen_off(False)
                     else:
+                        self.stream_view = "stream"
                         if self.screen_off:
                             self._apply_screen_off(False)
                 self._notify()
@@ -785,6 +803,7 @@ class XboxLinkManager:
                             self.target = ""
                             self.modal_open = False
                             self.screen_off = False
+                            self.stream_view = "stream"
                             self.error = ""
                     self.backlight.restore()
                     self._notify()
@@ -802,6 +821,7 @@ class XboxLinkManager:
                             self.target = ""
                             self.modal_open = False
                             self.screen_off = False
+                            self.stream_view = "stream"
                             self.error = ""
                     self.backlight.restore()
                     self._notify()
@@ -823,6 +843,7 @@ class XboxLinkManager:
                     self.enabled = False
                     self.state = "off"
                 self.screen_off = False
+                self.stream_view = "stream"
         if cleared:
             self._stop_inhibit()
         self.backlight.restore()
@@ -1485,9 +1506,9 @@ QUICKACCESS_JS = r"""
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V23__) return "already";
+  if (window.__XBOX_LINK_BP_V24__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V23__ = true;
+  window.__XBOX_LINK_BP_V24__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -1498,7 +1519,7 @@ BIGPICTURE_JS = r"""
     "xl-aod-overlay", "xl-awake-pill", "xl-settings-card",
     "xl-aod-overlay-v2", "xl-awake-pill-v2", "xl-settings-card-v2",
     "xl-aod-overlay-v3", "xl-awake-pill-v3", "xl-bt-card-v3",
-    "xl-awake-pill-v4", "xl-gp-overlay-v16"
+    "xl-awake-pill-v4", "xl-gp-overlay-v16", "xl-gp-osd-v17"
   ]) {
     const el = document.getElementById(oldId);
     if (el) el.remove();
@@ -1535,7 +1556,7 @@ BIGPICTURE_JS = r"""
       -webkit-user-drag: none;
     }
     #xl-gp-osd-v17 {
-      position: absolute;
+      position: fixed;
       top: 22px;
       left: 50%;
       transform: translateX(-50%);
@@ -1555,7 +1576,7 @@ BIGPICTURE_JS = r"""
       pointer-events: none;
       opacity: 0;
       transition: opacity 0.18s ease;
-      z-index: 5;
+      z-index: 2147483647;
     }
     #xl-gp-osd-v17.visible { opacity: 1; }
     #xl-gp-osd-track-v17 {
@@ -2153,21 +2174,22 @@ BIGPICTURE_JS = r"""
     <img id="xl-gp-video-v16" style="width:100%;height:100%;object-fit:contain;" draggable="false" alt="" />
     <canvas id="xl-gp-canvas-v21" style="width:100%;height:100%;object-fit:contain;display:none;"></canvas>
     <video id="xl-gp-h264-v18" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;display:none;"></video>
-    <div id="xl-gp-osd-v17">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="4"></circle>
-        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
-      </svg>
-      <div id="xl-gp-osd-track-v17"><div id="xl-gp-osd-fill-v17"></div></div>
-      <span id="xl-gp-osd-txt-v17">50%</span>
-    </div>
+  `;
+  const gpOsd = document.createElement("div");
+  gpOsd.id = "xl-gp-osd-v17";
+  gpOsd.innerHTML = `
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="4"></circle>
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+    </svg>
+    <div id="xl-gp-osd-track-v17"><div id="xl-gp-osd-fill-v17"></div></div>
+    <span id="xl-gp-osd-txt-v17">50%</span>
   `;
   const gpImg = gpOverlay.querySelector("#xl-gp-video-v16");
   const gpCanvas = gpOverlay.querySelector("#xl-gp-canvas-v21");
   const gpVideo = gpOverlay.querySelector("#xl-gp-h264-v18");
-  const gpOsd = gpOverlay.querySelector("#xl-gp-osd-v17");
-  const gpOsdFill = gpOverlay.querySelector("#xl-gp-osd-fill-v17");
-  const gpOsdTxt = gpOverlay.querySelector("#xl-gp-osd-txt-v17");
+  const gpOsdFill = gpOsd.querySelector("#xl-gp-osd-fill-v17");
+  const gpOsdTxt = gpOsd.querySelector("#xl-gp-osd-txt-v17");
   let gpVisible = false;
   let gpLoadedVer = -1;
   let gpActiveCodec = "mjpeg";
@@ -2756,6 +2778,7 @@ BIGPICTURE_JS = r"""
   gpOverlay.addEventListener("pointerup", handleGpPointerUp);
   gpOverlay.addEventListener("pointercancel", handleGpPointerUp);
   document.body.appendChild(gpOverlay);
+  document.body.appendChild(gpOsd);
 
   // Native SteamOS Connect / Pair Modal
   const modalBackdrop = document.createElement("div");
@@ -3321,16 +3344,10 @@ BIGPICTURE_JS = r"""
     // 2. Update Fullscreen Wii U GamePad Overlay & Dimmed AOD Overlay
     const briVer = Number(st.brightness_ver || 0);
     if (gpLastBriVer === -1) gpLastBriVer = briVer;
-    const showGamepad = on && !!st.gamepad_active && !!st.screen_off && !st.modal_open;
-    if (showGamepad) {
-      if (!gpVisible) closeSideMenusBP();
-      gpOverlay.classList.add("visible");
-      const ver = Number(st.gamepad_stream_ver || 0);
-      const codec = st.gamepad_codec || "mjpeg";
-      if (!gpVisible || gpLoadedVer !== ver || gpActiveCodec !== codec) {
-        gpVisible = true;
-        loadGpStream(ver, codec);
-      }
+    const gpStreaming = on && !!st.gamepad_active;
+    const gpRingMode = gpStreaming && !!st.screen_off && !st.modal_open && st.stream_view === "ring";
+    const showGamepad = gpStreaming && !!st.screen_off && !st.modal_open && !gpRingMode;
+    if (gpStreaming) {
       if (briVer > 0 && briVer !== gpLastBriVer) {
         gpLastBriVer = briVer;
         showGpBrightnessOsd(st.brightness_pct);
@@ -3342,6 +3359,17 @@ BIGPICTURE_JS = r"""
         gpOsdTimer = null;
       }
       gpOsd.classList.remove("visible");
+    }
+    if (showGamepad) {
+      if (!gpVisible) closeSideMenusBP();
+      gpOverlay.classList.add("visible");
+      const ver = Number(st.gamepad_stream_ver || 0);
+      const codec = st.gamepad_codec || "mjpeg";
+      if (!gpVisible || gpLoadedVer !== ver || gpActiveCodec !== codec) {
+        gpVisible = true;
+        loadGpStream(ver, codec);
+      }
+    } else {
       if (gpActivePointerId !== null) {
         gpActivePointerId = null;
         const pt = gpLastCoords;
@@ -3369,7 +3397,7 @@ BIGPICTURE_JS = r"""
     overlay.classList.toggle("visible", showAod);
     if (!showAod) return;
 
-    const showBattery = !!st.aod_battery;
+    const showBattery = !!st.aod_battery || gpRingMode;
     const ringWrap = overlay.querySelector("#xl-aod-ring-wrap-v4");
     const orb = overlay.querySelector("#xl-aod-orb-v4");
     const coverEl = overlay.querySelector("#xl-aod-cover-v4");
@@ -3461,15 +3489,16 @@ BIGPICTURE_JS = r"""
     }
     stopGpH264();
     gpImg.src = "";
+    gpOsd.remove();
     gpOverlay.remove();
     modalBackdrop.remove();
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V23__;
+    delete window.__XBOX_LINK_BP_V24__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v23";
+  return "installed_bp_v24";
 })()
 """
 
