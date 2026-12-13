@@ -487,6 +487,7 @@ class H264StreamStore:
         self._raw_ready = False
         self._gen = 0
         self._clients = 0
+        self._mse_clients = 0
         self._wake_cb = None
         self._closed = False
         self.keyframe_event = threading.Event()
@@ -502,9 +503,11 @@ class H264StreamStore:
             except Exception:
                 pass
 
-    def enter_client(self) -> int:
+    def enter_client(self, mse: bool = False) -> int:
         with self._cond:
             self._clients += 1
+            if mse:
+                self._mse_clients += 1
             gen = self._gen
             cb = self._wake_cb
         self.keyframe_event.set()
@@ -515,12 +518,17 @@ class H264StreamStore:
                 pass
         return gen
 
-    def leave_client(self) -> None:
+    def leave_client(self, mse: bool = False) -> None:
         with self._cond:
             self._clients = max(0, self._clients - 1)
+            if mse:
+                self._mse_clients = max(0, self._mse_clients - 1)
 
     def has_clients(self) -> bool:
         return self._clients > 0
+
+    def has_mse_clients(self) -> bool:
+        return self._mse_clients > 0
 
     def set_init(self, init_segment: bytes, codec_mime: str) -> None:
         with self._cond:
@@ -793,10 +801,17 @@ def start_mjpeg_server(
                     if not units:
                         continue
                     try:
-                        for seq, is_kf, ts_us, au in units:
-                            hdr = struct.pack(">BQI", 1 if is_kf else 0, ts_us, len(au))
-                            self.wfile.write(hdr + au)
+                        if len(units) == 1:
+                            seq, is_kf, ts_us, au = units[0]
+                            self.wfile.write(struct.pack(">BQI", 1 if is_kf else 0, ts_us, len(au)) + au)
                             last_seq = seq
+                        else:
+                            parts = []
+                            for seq, is_kf, ts_us, au in units:
+                                parts.append(struct.pack(">BQI", 1 if is_kf else 0, ts_us, len(au)))
+                                parts.append(au)
+                                last_seq = seq
+                            self.wfile.write(b"".join(parts))
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         break
@@ -817,7 +832,7 @@ def start_mjpeg_server(
             except OSError:
                 pass
 
-            gen = h264_store.enter_client()
+            gen = h264_store.enter_client(mse=True)
             try:
                 init_seg, codec_mime, closed = h264_store.wait_init(timeout=5.0, gen=gen)
                 if closed or not init_seg:
@@ -861,7 +876,7 @@ def start_mjpeg_server(
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         break
             finally:
-                h264_store.leave_client()
+                h264_store.leave_client(mse=True)
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -1221,6 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
                     on_raw_h264=h264_store.append_raw_unit if selected_codec == "h264" else None,
                     has_clients=active_store.has_clients,
                     on_wake_ready=active_store.set_wake_callback,
+                    has_mse_clients=h264_store.has_mse_clients if selected_codec == "h264" else None,
                 )
             except Exception as exc:
                 if not stop_event.is_set():

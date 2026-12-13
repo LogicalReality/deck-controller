@@ -1575,9 +1575,9 @@ QUICKACCESS_JS = r"""
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V25__) return "already";
+  if (window.__XBOX_LINK_BP_V26__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V25__ = true;
+  window.__XBOX_LINK_BP_V26__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -2321,6 +2321,87 @@ BIGPICTURE_JS = r"""
     }, 1000);
   }
 
+  let gpRenderer = null;
+
+  function getGpCanvasRenderer() {
+    if (gpRenderer) {
+      if (gpRenderer.kind !== "2d" && gpRenderer.gl && gpRenderer.gl.isContextLost && gpRenderer.gl.isContextLost()) {
+        gpRenderer = null;
+      } else {
+        return gpRenderer;
+      }
+    }
+    const glOpts = {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      desynchronized: true,
+      powerPreference: "low-power",
+      preserveDrawingBuffer: false,
+    };
+    let gl = null;
+    let kind = "webgl2";
+    try { gl = gpCanvas.getContext("webgl2", glOpts); } catch (e) {}
+    if (!gl) {
+      kind = "webgl";
+      try { gl = gpCanvas.getContext("webgl", glOpts); } catch (e) {}
+    }
+    if (gl) {
+      try {
+        const vsSrc = "attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5); gl_Position = vec4(aPos, 0.0, 1.0); }";
+        const fsSrc = "precision mediump float; uniform sampler2D uTex; varying vec2 vUv; void main(){ gl_FragColor = texture2D(uTex, vUv); }";
+        const compile = (type, src) => {
+          const sh = gl.createShader(type);
+          gl.shaderSource(sh, src);
+          gl.compileShader(sh);
+          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error("shader");
+          return sh;
+        };
+        const prog = gl.createProgram();
+        gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error("link");
+        gl.useProgram(prog);
+        const vbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        const loc = gl.getAttribLocation(prog, "aPos");
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+        const tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.uniform1i(gl.getUniformLocation(prog, "uTex"), 0);
+        gpRenderer = {
+          kind,
+          gl,
+          draw(frame, fw, fh) {
+            gl.viewport(0, 0, fw, fh);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          },
+        };
+        return gpRenderer;
+      } catch (e) {}
+    }
+    const ctx2d = gpCanvas.getContext("2d", { alpha: false, desynchronized: true });
+    if (!ctx2d) return null;
+    gpRenderer = {
+      kind: "2d",
+      gl: null,
+      draw(frame, fw, fh) {
+        ctx2d.drawImage(frame, 0, 0, fw, fh);
+      },
+    };
+    return gpRenderer;
+  }
+
   function startGpWebCodecs(ver) {
     if (
       gpWebCodecsFailed ||
@@ -2388,14 +2469,14 @@ BIGPICTURE_JS = r"""
         gpCanvas.height = initH;
       }
       gpH264Mode = "webcodecs";
-      const ctx = gpCanvas.getContext("2d", { alpha: false, desynchronized: true });
-      if (!ctx) {
+      const renderer = getGpCanvasRenderer();
+      if (!renderer) {
         fallbackToMse();
         return;
       }
 
       let decodedFrames = 0;
-      window.__xlGpStats = { mode: "webcodecs", codec: codecStr, frames: 0, queue: 0 };
+      window.__xlGpStats = { mode: "webcodecs", renderer: renderer.kind, codec: codecStr, frames: 0, queue: 0 };
 
       let decoder;
       try {
@@ -2409,7 +2490,7 @@ BIGPICTURE_JS = r"""
                 gpCanvas.width = fw;
                 gpCanvas.height = fh;
               }
-              ctx.drawImage(frame, 0, 0, fw, fh);
+              renderer.draw(frame, fw, fh);
               decodedFrames++;
               window.__xlGpStats.frames = decodedFrames;
             } finally {
@@ -3646,10 +3727,10 @@ BIGPICTURE_JS = r"""
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V25__;
+    delete window.__XBOX_LINK_BP_V26__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v25";
+  return "installed_bp_v26";
 })()
 """
 

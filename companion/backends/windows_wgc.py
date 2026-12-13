@@ -250,6 +250,7 @@ class WindowsWgcBackend(GamePadBackend):
         on_raw_h264: Callable[[bool, int, bytes, str, int, int], None] | None = None,
         has_clients: Callable[[], bool] | None = None,
         on_wake_ready: Callable[[Callable[[], None] | None], None] | None = None,
+        has_mse_clients: Callable[[], bool] | None = None,
     ) -> None:
         import cv2
 
@@ -273,7 +274,7 @@ class WindowsWgcBackend(GamePadBackend):
             print(f"[OK] H.264 encoder active: {h264_enc.encoder_name} ({h264_enc.encoder_label})")
 
         min_interval = 1.0 / float(max(1, min(120, fps)))
-        capture_gate = min_interval * 0.90  # avoid aliasing with 60 Hz vsync
+        capture_gate = min_interval * 0.55  # absorb WGC 60 Hz jitter without dropping frames
         encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(10, min(100, int(quality)))]
 
         capture = self._create_capture(target)
@@ -286,14 +287,18 @@ class WindowsWgcBackend(GamePadBackend):
             on_wake_ready(mailbox.wake)
 
         def _emit_h264(bgr_img, want_kf: bool, ts: float):
+            mux_fmp4 = True if has_mse_clients is None else bool(has_mse_clients())
             new_init, frags, raw_units = h264_enc.encode_bgr_with_raw(
                 bgr_img,
                 force_keyframe=want_kf,
                 now=ts,
+                mux_fmp4=mux_fmp4,
             )
             if on_raw_h264 is not None:
                 for is_kf, ts_us, au_bytes in raw_units:
                     on_raw_h264(is_kf, ts_us, au_bytes, h264_enc.codec_mime, target_w, target_h)
+            if not mux_fmp4:
+                return
             if new_init and on_init_segment is not None:
                 on_init_segment(new_init, h264_enc.codec_mime)
             got_kf = False
@@ -301,12 +306,13 @@ class WindowsWgcBackend(GamePadBackend):
                 if is_kf:
                     got_kf = True
                 on_frame((is_kf, frag))
-            # Flush 1-frame mov muxer pipeline immediately when a newly joined client requested a keyframe
+            # Flush 1-frame mov muxer pipeline immediately when a newly joined MSE client requested a keyframe
             if want_kf and not got_kf:
                 new_init2, frags2, raw_units2 = h264_enc.encode_bgr_with_raw(
                     bgr_img,
                     force_keyframe=False,
                     now=ts + 0.002,
+                    mux_fmp4=True,
                 )
                 if on_raw_h264 is not None:
                     for is_kf, ts_us, au_bytes in raw_units2:
@@ -373,8 +379,7 @@ class WindowsWgcBackend(GamePadBackend):
 
                 ih, iw = img.shape[0], img.shape[1]
                 if iw != target_w or ih != target_h:
-                    interp = cv2.INTER_AREA if (iw > target_w or ih > target_h) else cv2.INTER_LINEAR
-                    img = cv2.resize(img, (target_w, target_h), interpolation=interp)
+                    img = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
                 if use_h264:
                     last_resized = img

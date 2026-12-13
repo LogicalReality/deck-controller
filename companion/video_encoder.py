@@ -34,6 +34,13 @@ ENCODER_CANDIDATES: list[tuple[str, bool, str, str, dict[str, str]]] = [
     (
         "h264_qsv",
         True,
+        "Intel QuickSync Low-Power",
+        "nv12",
+        {"preset": "veryfast", "low_power": "1", "look_ahead": "0", "async_depth": "1", "forced_idr": "1", "idr_interval": "0"},
+    ),
+    (
+        "h264_qsv",
+        True,
         "Intel QuickSync",
         "nv12",
         {"preset": "veryfast", "async_depth": "1", "forced_idr": "1", "idr_interval": "0"},
@@ -469,6 +476,7 @@ class H264Fmp4Encoder:
         self._last_pts = -1
         self._last_mux_dts = -1
         self._frame_count = 0
+        self._uv_buf = None
 
         candidates = list(ENCODER_CANDIDATES)
         if preferred_encoder:
@@ -507,6 +515,33 @@ class H264Fmp4Encoder:
                         pass
 
         raise RuntimeError(f"Could not initialize any H.264 encoder: {last_err}")
+
+    def _bgr_to_video_frame(self, bgr_image):
+        import av
+
+        try:
+            import cv2
+            import numpy as np
+
+            h, w = bgr_image.shape[:2]
+            i420 = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2YUV_I420)
+            if self.pix_fmt == "yuv420p":
+                return av.VideoFrame.from_ndarray(i420, format="yuv420p")
+            if self.pix_fmt == "nv12":
+                y = i420[:h, :]
+                u = i420[h : h + h // 4, :].reshape(h // 2, w // 2)
+                v = i420[h + h // 4 :, :].reshape(h // 2, w // 2)
+                if self._uv_buf is None or self._uv_buf.shape != (h // 2, w):
+                    self._uv_buf = np.empty((h // 2, w), dtype=np.uint8)
+                self._uv_buf[:, 0::2] = u
+                self._uv_buf[:, 1::2] = v
+                vf = av.VideoFrame(w, h, "nv12")
+                vf.planes[0].update(y)
+                vf.planes[1].update(self._uv_buf)
+                return vf
+        except Exception:
+            pass
+        return av.VideoFrame.from_ndarray(bgr_image, format="bgr24").reformat(format=self.pix_fmt)
 
     def _refresh_sps_pps(self, pkt_bytes: bytes) -> None:
         if not self._sps or not self._pps:
@@ -570,9 +605,9 @@ class H264Fmp4Encoder:
         bgr_image,
         force_keyframe: bool = False,
         now: float | None = None,
+        mux_fmp4: bool = True,
     ) -> tuple[bytes | None, list[tuple[bool, bytes]], list[tuple[bool, int, bytes]]]:
         """Encode one BGR24 frame -> (fmp4_init, fmp4_frags, raw_annexb_units[(is_kf, ts_us, au)])."""
-        import av
         from av.video.frame import PictureType
 
         if self._container is None or self._stream is None:
@@ -588,7 +623,7 @@ class H264Fmp4Encoder:
                 pts = self._last_pts + self.frame_duration
         self._last_pts = pts
 
-        frame = av.VideoFrame.from_ndarray(bgr_image, format="bgr24").reformat(format=self.pix_fmt)
+        frame = self._bgr_to_video_frame(bgr_image)
         frame.pts = pts
         frame.time_base = self.time_base
         if force_keyframe or self._frame_count == 0:
@@ -616,8 +651,11 @@ class H264Fmp4Encoder:
                 ts_us = int(round(pkt.pts * 1_000_000 / 90000))
                 raw_units.append((actual_kf, ts_us, au_bytes))
 
-            self._container.mux(pkt)
+            if mux_fmp4:
+                self._container.mux(pkt)
 
+        if not mux_fmp4:
+            return None, [], raw_units
         raw = self._sink.take()
         new_init, frags = self._split_emitted(raw)
         return new_init, frags, raw_units
