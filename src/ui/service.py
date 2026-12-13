@@ -574,7 +574,7 @@ class XboxLinkManager:
                 and (time.monotonic() - self.gamepad_last_seen) > timeout_s
             )
         if expired:
-            log("GamePad stream heartbeat timed out (>10s); clearing stream.")
+            log(f"GamePad stream heartbeat timed out (>{timeout_s:.1f}s); clearing stream.")
             self.clear_gamepad_stream()
 
     def send_gamepad_touch(self, action: str, x: float, y: float) -> bool:
@@ -805,6 +805,12 @@ class XboxLinkManager:
                             self.screen_off = False
                             self.stream_view = "stream"
                             self.error = ""
+                            if reason == "system sleep":
+                                self.gamepad_active = False
+                                self.gamepad_codec = "mjpeg"
+                                self.gamepad_stream_url = ""
+                                self.gamepad_touch_host = ""
+                                self.gamepad_last_seen = 0.0
                     self.backlight.restore()
                     self._notify()
                     threading.Thread(target=self.stop, daemon=True).start()
@@ -823,6 +829,12 @@ class XboxLinkManager:
                             self.screen_off = False
                             self.stream_view = "stream"
                             self.error = ""
+                            if reason == "system sleep":
+                                self.gamepad_active = False
+                                self.gamepad_codec = "mjpeg"
+                                self.gamepad_stream_url = ""
+                                self.gamepad_touch_host = ""
+                                self.gamepad_last_seen = 0.0
                     self.backlight.restore()
                     self._notify()
                     threading.Thread(target=self.stop, daemon=True).start()
@@ -3602,10 +3614,11 @@ class CefBridge:
         # Inject immediately on startup without waiting 5s
         self._sync_once(force_scan=True)
         while not self.stop_ev.is_set():
-            # Wake immediately on state change, or every 5s to keep battery/injection fresh
-            woke = self.push_ev.wait(timeout=5.0)
+            # Wake immediately on state change; poll faster (2s) only while streaming is active
+            wait_s = 2.0 if self.mgr.gamepad_active else 5.0
+            woke = self.push_ev.wait(timeout=wait_s)
             self.push_ev.clear()
-            self.mgr.check_gamepad_timeout(10.0)
+            self.mgr.check_gamepad_timeout(7.5)
             cur_batt = read_battery()
             batt_changed = cur_batt != self.last_batt
             self.last_batt = cur_batt

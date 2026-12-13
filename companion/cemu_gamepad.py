@@ -406,7 +406,39 @@ class FrameStore:
         self._cond = threading.Condition()
         self._frame: bytes | None = None
         self._seq = 0
+        self._gen = 0
+        self._clients = 0
+        self._wake_cb = None
         self._closed = False
+
+    def set_wake_callback(self, cb) -> None:
+        with self._cond:
+            self._wake_cb = cb
+            active = self._clients > 0
+        if active and cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def enter_client(self) -> int:
+        with self._cond:
+            self._clients += 1
+            gen = self._gen
+            cb = self._wake_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+        return gen
+
+    def leave_client(self) -> None:
+        with self._cond:
+            self._clients = max(0, self._clients - 1)
+
+    def has_clients(self) -> bool:
+        return self._clients > 0
 
     def update(self, jpeg_bytes: bytes) -> None:
         with self._cond:
@@ -416,6 +448,7 @@ class FrameStore:
 
     def clear(self) -> None:
         with self._cond:
+            self._gen += 1
             self._frame = None
             self._cond.notify_all()
 
@@ -424,12 +457,18 @@ class FrameStore:
             self._closed = True
             self._cond.notify_all()
 
-    def wait_next(self, last_seq: int, timeout: float = KEEPALIVE_INTERVAL_S) -> tuple[bytes | None, int, bool]:
+    def wait_next(
+        self,
+        last_seq: int,
+        timeout: float = KEEPALIVE_INTERVAL_S,
+        gen: int | None = None,
+    ) -> tuple[bytes | None, int, bool]:
         """Wait for a newer frame, or return the last cached JPEG on timeout as keepalive."""
         with self._cond:
-            if not self._closed and self._seq == last_seq:
+            if not self._closed and (gen is None or self._gen == gen) and self._seq == last_seq:
                 self._cond.wait(timeout=timeout)
-            return self._frame, self._seq, self._closed
+            stale = self._closed or (gen is not None and self._gen != gen)
+            return self._frame, self._seq, stale
 
 
 class H264StreamStore:
@@ -446,8 +485,42 @@ class H264StreamStore:
         self._raw_ring: deque[tuple[int, bool, int, bytes]] = deque(maxlen=maxlen)
         self._raw_seq = 0
         self._raw_ready = False
+        self._gen = 0
+        self._clients = 0
+        self._wake_cb = None
         self._closed = False
         self.keyframe_event = threading.Event()
+
+    def set_wake_callback(self, cb) -> None:
+        with self._cond:
+            self._wake_cb = cb
+            active = self._clients > 0
+        if active and cb is not None:
+            self.keyframe_event.set()
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def enter_client(self) -> int:
+        with self._cond:
+            self._clients += 1
+            gen = self._gen
+            cb = self._wake_cb
+        self.keyframe_event.set()
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+        return gen
+
+    def leave_client(self) -> None:
+        with self._cond:
+            self._clients = max(0, self._clients - 1)
+
+    def has_clients(self) -> bool:
+        return self._clients > 0
 
     def set_init(self, init_segment: bytes, codec_mime: str) -> None:
         with self._cond:
@@ -484,9 +557,16 @@ class H264StreamStore:
 
     def request_keyframe(self) -> None:
         self.keyframe_event.set()
+        cb = self._wake_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def clear(self) -> None:
         with self._cond:
+            self._gen += 1
             self._init_segment = b""
             self._ring.clear()
             self._raw_ring.clear()
@@ -498,26 +578,28 @@ class H264StreamStore:
             self._closed = True
             self._cond.notify_all()
 
-    def wait_init(self, timeout: float = 5.0) -> tuple[bytes, str, bool]:
+    def wait_init(self, timeout: float = 5.0, gen: int | None = None) -> tuple[bytes, str, bool]:
         deadline = time.monotonic() + timeout
         with self._cond:
-            while not self._closed and not self._init_segment:
+            while not self._closed and (gen is None or self._gen == gen) and not self._init_segment:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 self._cond.wait(timeout=min(0.25, rem))
-            return self._init_segment, self._codec_mime, self._closed
+            stale = self._closed or (gen is not None and self._gen != gen)
+            return self._init_segment, self._codec_mime, stale
 
-    def wait_raw_ready(self, timeout: float = 5.0) -> tuple[str, int, int, bool]:
+    def wait_raw_ready(self, timeout: float = 5.0, gen: int | None = None) -> tuple[str, int, int, bool]:
         deadline = time.monotonic() + timeout
         with self._cond:
-            while not self._closed and not self._raw_ready:
+            while not self._closed and (gen is None or self._gen == gen) and not self._raw_ready:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 self._cond.wait(timeout=min(0.25, rem))
-            if self._closed or not self._raw_ready:
-                return "", 0, 0, self._closed
+            stale = self._closed or (gen is not None and self._gen != gen)
+            if stale or not self._raw_ready:
+                return "", 0, 0, stale
             return self._codec_mime, self._width, self._height, False
 
     def wait_raw_units(
@@ -525,16 +607,17 @@ class H264StreamStore:
         last_seq: int,
         need_keyframe: bool,
         timeout: float = 1.5,
+        gen: int | None = None,
     ) -> tuple[list[tuple[int, bool, int, bytes]], bool, bool]:
         """Return (raw_units[(seq, is_kf, ts_us, au)], resynced_needs_kf, closed)."""
         with self._cond:
-            if not self._closed:
+            if not self._closed and (gen is None or self._gen == gen):
                 ready = [item for item in self._raw_ring if item[0] > last_seq]
                 if need_keyframe:
                     ready = [item for item in ready if item[1]]
                 if not ready:
                     self._cond.wait(timeout=timeout)
-            if self._closed:
+            if self._closed or (gen is not None and self._gen != gen):
                 return [], need_keyframe, True
 
             items = list(self._raw_ring)
@@ -569,17 +652,18 @@ class H264StreamStore:
         last_seq: int,
         need_keyframe: bool,
         timeout: float = 1.5,
+        gen: int | None = None,
     ) -> tuple[list[tuple[int, bool, bytes]], bool, bool]:
         """Return (fragments, resynced_needs_kf, closed) for a streaming HTTP client."""
         with self._cond:
-            if not self._closed:
+            if not self._closed and (gen is None or self._gen == gen):
                 # Check if matching fragments are already queued
                 ready = [item for item in self._ring if item[0] > last_seq]
                 if need_keyframe:
                     ready = [item for item in ready if item[1]]
                 if not ready:
                     self._cond.wait(timeout=timeout)
-            if self._closed:
+            if self._closed or (gen is not None and self._gen != gen):
                 return [], need_keyframe, True
 
             items = list(self._ring)
@@ -676,43 +760,48 @@ def start_mjpeg_server(
             except OSError:
                 pass
 
-            h264_store.request_keyframe()
-            codec_mime, width, height, closed = h264_store.wait_raw_ready(timeout=5.0)
-            if closed or not codec_mime:
-                self.send_response(503)
+            gen = h264_store.enter_client()
+            try:
+                codec_mime, width, height, closed = h264_store.wait_raw_ready(timeout=5.0, gen=gen)
+                if closed or not codec_mime:
+                    self.send_response(503)
+                    self._send_cors()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                self.send_response(200)
                 self._send_cors()
-                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-Video-Codec", codec_mime)
+                self.send_header("X-Video-Width", str(width))
+                self.send_header("X-Video-Height", str(height))
+                self.send_header("Connection", "close")
                 self.end_headers()
-                return
 
-            self.send_response(200)
-            self._send_cors()
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("X-Video-Codec", codec_mime)
-            self.send_header("X-Video-Width", str(width))
-            self.send_header("X-Video-Height", str(height))
-            self.send_header("Connection", "close")
-            self.end_headers()
-
-            h264_store.request_keyframe()
-            last_seq = 0
-            need_kf = True
-            while True:
-                units, need_kf, closed = h264_store.wait_raw_units(last_seq, need_kf, timeout=1.5)
-                if closed:
-                    break
-                if not units:
-                    continue
-                try:
-                    for seq, is_kf, ts_us, au in units:
-                        hdr = struct.pack(">BQI", 1 if is_kf else 0, ts_us, len(au))
-                        self.wfile.write(hdr + au)
-                        last_seq = seq
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    break
+                h264_store.request_keyframe()
+                last_seq = 0
+                need_kf = True
+                while True:
+                    units, need_kf, closed = h264_store.wait_raw_units(
+                        last_seq, need_kf, timeout=1.5, gen=gen
+                    )
+                    if closed:
+                        break
+                    if not units:
+                        continue
+                    try:
+                        for seq, is_kf, ts_us, au in units:
+                            hdr = struct.pack(">BQI", 1 if is_kf else 0, ts_us, len(au))
+                            self.wfile.write(hdr + au)
+                            last_seq = seq
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        break
+            finally:
+                h264_store.leave_client()
 
         def _serve_h264_stream(self):
             if h264_store is None:
@@ -728,46 +817,51 @@ def start_mjpeg_server(
             except OSError:
                 pass
 
-            h264_store.request_keyframe()
-            init_seg, codec_mime, closed = h264_store.wait_init(timeout=5.0)
-            if closed or not init_seg:
-                self.send_response(503)
-                self._send_cors()
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-
-            self.send_response(200)
-            self._send_cors()
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("X-Video-Codec", codec_mime)
-            self.send_header("Connection", "close")
-            self.end_headers()
-
+            gen = h264_store.enter_client()
             try:
-                self.wfile.write(init_seg)
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                return
+                init_seg, codec_mime, closed = h264_store.wait_init(timeout=5.0, gen=gen)
+                if closed or not init_seg:
+                    self.send_response(503)
+                    self._send_cors()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
 
-            h264_store.request_keyframe()
-            last_seq = 0
-            need_kf = True
-            while True:
-                frags, need_kf, closed = h264_store.wait_fragments(last_seq, need_kf, timeout=1.5)
-                if closed:
-                    break
-                if not frags:
-                    continue
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("X-Video-Codec", codec_mime)
+                self.send_header("Connection", "close")
+                self.end_headers()
+
                 try:
-                    for seq, _, chunk in frags:
-                        self.wfile.write(chunk)
-                        last_seq = seq
+                    self.wfile.write(init_seg)
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    break
+                    return
+
+                h264_store.request_keyframe()
+                last_seq = 0
+                need_kf = True
+                while True:
+                    frags, need_kf, closed = h264_store.wait_fragments(
+                        last_seq, need_kf, timeout=1.5, gen=gen
+                    )
+                    if closed:
+                        break
+                    if not frags:
+                        continue
+                    try:
+                        for seq, _, chunk in frags:
+                            self.wfile.write(chunk)
+                            last_seq = seq
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        break
+            finally:
+                h264_store.leave_client()
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -803,34 +897,38 @@ def start_mjpeg_server(
             except OSError:
                 pass
 
-            self.send_response(200)
-            self._send_cors()
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-            self.send_header("Connection", "close")
-            self.end_headers()
+            gen = store.enter_client()
+            try:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Connection", "close")
+                self.end_headers()
 
-            last_seq = 0
-            while True:
-                frame, seq, closed = store.wait_next(last_seq, timeout=KEEPALIVE_INTERVAL_S)
-                if closed:
-                    break
-                if frame is None:
-                    continue
-                last_seq = seq
-                packet = (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n"
-                    + f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
-                    + frame
-                    + b"\r\n"
-                )
-                try:
-                    self.wfile.write(packet)
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    break
+                last_seq = 0
+                while True:
+                    frame, seq, closed = store.wait_next(last_seq, timeout=KEEPALIVE_INTERVAL_S, gen=gen)
+                    if closed:
+                        break
+                    if frame is None:
+                        continue
+                    last_seq = seq
+                    packet = (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
+                        + frame
+                        + b"\r\n"
+                    )
+                    try:
+                        self.wfile.write(packet)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        break
+            finally:
+                store.leave_client()
 
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
@@ -1000,10 +1098,13 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 68)
 
     stop_event = threading.Event()
+    cleanup_done = threading.Event()
     store = FrameStore()
     h264_store = H264StreamStore()
     target_lock = threading.Lock()
+    deck_notify_lock = threading.Lock()
     active_target: list[WindowTarget | None] = [None]
+    deck_notified_active = [False]
 
     def get_target() -> WindowTarget | None:
         with target_lock:
@@ -1012,6 +1113,26 @@ def main(argv: list[str] | None = None) -> int:
     def set_target(t: WindowTarget | None) -> None:
         with target_lock:
             active_target[0] = t
+
+    start_payload = {
+        "stream_url": stream_url,
+        "touch_port": args.touch_port,
+        "codec": selected_codec,
+    }
+
+    def notify_deck_start() -> None:
+        with deck_notify_lock:
+            if stop_event.is_set() or get_target() is None:
+                return
+            if post_deck_json(deck_ip, "/gamepad/start", start_payload):
+                deck_notified_active[0] = True
+
+    def notify_deck_stop(timeout: float = 1.5, force: bool = False) -> None:
+        set_target(None)
+        with deck_notify_lock:
+            if deck_notified_active[0] or force:
+                deck_notified_active[0] = False
+                post_deck_json(deck_ip, "/gamepad/stop", timeout=timeout)
 
     http_srv = start_mjpeg_server(args.port, store, h264_store=h264_store)
     touch_srv = TouchUdpListener(args.touch_port, backend, get_target, stop_event)
@@ -1025,19 +1146,39 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _handle_sig)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_sig)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _handle_sig)
 
-    start_payload = {
-        "stream_url": stream_url,
-        "touch_port": args.touch_port,
-        "codec": selected_codec,
-    }
+    win_ctrl_handler_ref = None
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            _CTRL_HANDLER_T = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+            def _win_ctrl_handler(ctrl_type: int) -> bool:
+                # CTRL_CLOSE_EVENT=2, CTRL_LOGOFF_EVENT=5, CTRL_SHUTDOWN_EVENT=6
+                if ctrl_type in (2, 5, 6):
+                    stop_event.set()
+                    if not cleanup_done.wait(2.5):
+                        notify_deck_stop(timeout=1.0, force=True)
+                    return True
+                return False
+
+            win_ctrl_handler_ref = _CTRL_HANDLER_T(_win_ctrl_handler)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(win_ctrl_handler_ref, True)
+        except Exception:
+            win_ctrl_handler_ref = None
 
     def _heartbeat_loop():
         while not stop_event.wait(HEARTBEAT_INTERVAL_S):
             if get_target() is not None:
-                post_deck_json(deck_ip, "/gamepad/start", start_payload)
+                notify_deck_start()
 
     threading.Thread(target=_heartbeat_loop, daemon=True, name="deck-heartbeat").start()
+
+    active_store = h264_store if selected_codec == "h264" else store
 
     try:
         waiting_logged = False
@@ -1054,7 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
             waiting_logged = False
             print(f"[OK] Capturing window: '{target.title}' (hwnd={target.handle})")
             set_target(target)
-            post_deck_json(deck_ip, "/gamepad/start", start_payload)
+            notify_deck_start()
 
             def _on_frame(payload):
                 if selected_codec == "h264":
@@ -1078,21 +1219,21 @@ def main(argv: list[str] | None = None) -> int:
                     on_init_segment=h264_store.set_init if selected_codec == "h264" else None,
                     keyframe_event=h264_store.keyframe_event if selected_codec == "h264" else None,
                     on_raw_h264=h264_store.append_raw_unit if selected_codec == "h264" else None,
+                    has_clients=active_store.has_clients,
+                    on_wake_ready=active_store.set_wake_callback,
                 )
             except Exception as exc:
                 if not stop_event.is_set():
                     print(f"[!] Capture interrupted: {exc}")
             finally:
-                set_target(None)
+                notify_deck_stop()
                 store.clear()
                 h264_store.clear()
-                post_deck_json(deck_ip, "/gamepad/stop")
                 if not stop_event.is_set():
                     print("[*] GamePad window closed; notified Steam Deck.")
                     stop_event.wait(1.0)
     finally:
-        set_target(None)
-        post_deck_json(deck_ip, "/gamepad/stop")
+        notify_deck_stop(timeout=1.5)
         store.close()
         h264_store.close()
         touch_srv.stop()
@@ -1101,6 +1242,13 @@ def main(argv: list[str] | None = None) -> int:
             http_srv.server_close()
         except Exception:
             pass
+        cleanup_done.set()
+        if win_ctrl_handler_ref is not None:
+            try:
+                import ctypes
+                ctypes.windll.kernel32.SetConsoleCtrlHandler(win_ctrl_handler_ref, False)
+            except Exception:
+                pass
     return 0
 
 

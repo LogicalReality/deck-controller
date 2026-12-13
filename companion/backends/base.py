@@ -38,6 +38,8 @@ class GamePadBackend(ABC):
         on_init_segment: Callable[[bytes, str], None] | None = None,
         keyframe_event: threading.Event | None = None,
         on_raw_h264: Callable[[bool, int, bytes, str, int, int], None] | None = None,
+        has_clients: Callable[[], bool] | None = None,
+        on_wake_ready: Callable[[Callable[[], None] | None], None] | None = None,
     ) -> None:
         """Capture frames from `target`, encode as MJPEG or H.264 (raw Annex-B + fMP4), and invoke callbacks."""
 

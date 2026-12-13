@@ -611,6 +611,10 @@ class Daemon:
             deck.release()
             self.screen_off = False
             self.stream_view = "stream"
+            if self.streaming_active:
+                self.streaming_active = False
+                if power is not None:
+                    power.set_streaming_mode(False)
             with self.link_lock:
                 self.link = None
                 self.encoder = None

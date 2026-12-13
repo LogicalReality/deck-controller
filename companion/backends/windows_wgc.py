@@ -26,11 +26,12 @@ TARGET_HEIGHT = 720
 
 
 class _LatestFrameBox:
-    """Single-slot drop-oldest mailbox decoupling WGC capture from JPEG encoding."""
+    """Single-slot drop-oldest mailbox decoupling WGC capture from JPEG/H.264 encoding."""
 
     def __init__(self):
         self._cond = threading.Condition()
         self._frame = None
+        self._woken = False
         self._closed = False
 
     def put(self, frame) -> None:
@@ -38,12 +39,18 @@ class _LatestFrameBox:
             self._frame = frame
             self._cond.notify()
 
+    def wake(self) -> None:
+        with self._cond:
+            self._woken = True
+            self._cond.notify_all()
+
     def take(self):
         with self._cond:
-            while self._frame is None and not self._closed:
+            while self._frame is None and not self._woken and not self._closed:
                 self._cond.wait(timeout=0.5)
             frame = self._frame
             self._frame = None
+            self._woken = False
             return frame, self._closed
 
     def close(self) -> None:
@@ -241,6 +248,8 @@ class WindowsWgcBackend(GamePadBackend):
         on_init_segment: Callable[[bytes, str], None] | None = None,
         keyframe_event: threading.Event | None = None,
         on_raw_h264: Callable[[bool, int, bytes, str, int, int], None] | None = None,
+        has_clients: Callable[[], bool] | None = None,
+        on_wake_ready: Callable[[Callable[[], None] | None], None] | None = None,
     ) -> None:
         import cv2
 
@@ -273,6 +282,8 @@ class WindowsWgcBackend(GamePadBackend):
         control_holder: list[object] = []
         last_captured = [0.0]
         mailbox = _LatestFrameBox()
+        if on_wake_ready is not None:
+            on_wake_ready(mailbox.wake)
 
         def _emit_h264(bgr_img, want_kf: bool, ts: float):
             new_init, frags, raw_units = h264_enc.encode_bgr_with_raw(
@@ -307,22 +318,49 @@ class WindowsWgcBackend(GamePadBackend):
 
         def _encoder_worker():
             prev_sig: bytes | None = None
+            latest_raw = None
             last_resized = None
             last_emitted_ts = 0.0
+            was_idle = False
             while not stop_event.is_set():
                 img, closed = mailbox.take()
+                if img is not None:
+                    latest_raw = img
+                if closed:
+                    break
+
+                active = True if has_clients is None else bool(has_clients())
+                if not active:
+                    was_idle = True
+                    prev_sig = None
+                    continue
+
                 now = time.monotonic()
                 want_kf = bool(keyframe_event is not None and keyframe_event.is_set())
+                if was_idle:
+                    was_idle = False
+                    if img is None and latest_raw is not None:
+                        img = latest_raw
+                    if use_h264:
+                        want_kf = True
 
                 if img is None:
-                    if closed:
-                        break
-                    if use_h264 and last_resized is not None and (want_kf or (now - last_emitted_ts) >= 0.15):
-                        if want_kf and keyframe_event is not None:
-                            keyframe_event.clear()
-                        _emit_h264(last_resized, want_kf, now)
-                        last_emitted_ts = now
-                    continue
+                    if use_h264:
+                        if last_resized is None and latest_raw is not None:
+                            img = latest_raw
+                        elif last_resized is not None and (want_kf or (now - last_emitted_ts) >= 0.15):
+                            if want_kf and keyframe_event is not None:
+                                keyframe_event.clear()
+                            _emit_h264(last_resized, want_kf, now)
+                            last_emitted_ts = now
+                            continue
+                        else:
+                            continue
+                    else:
+                        if latest_raw is not None and prev_sig is None:
+                            img = latest_raw
+                        else:
+                            continue
 
                 sig = img[::16, ::16].tobytes()
                 if use_h264:
@@ -362,7 +400,9 @@ class WindowsWgcBackend(GamePadBackend):
                 return
 
             now = time.monotonic()
-            if (now - last_captured[0]) < capture_gate:
+            active = True if has_clients is None else bool(has_clients())
+            gate = capture_gate if active else 0.5
+            if last_captured[0] > 0.0 and (now - last_captured[0]) < gate:
                 return
 
             buf = frame.frame_buffer
@@ -416,6 +456,8 @@ class WindowsWgcBackend(GamePadBackend):
                             pass
                     break
         finally:
+            if on_wake_ready is not None:
+                on_wake_ready(None)
             mailbox.close()
             worker.join(timeout=2.0)
             enc_thread.join(timeout=2.0)
