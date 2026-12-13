@@ -56,6 +56,16 @@ CEF_JSON_URL = "http://127.0.0.1:8080/json"
 WPCTL_GUARD_SECONDS = 45
 WPCTL_STUCK_AFTER = 5.0
 
+DEFAULT_PROFILE = "xbox_elite"
+PROFILE_CATALOG: list[dict] = [
+    {"id": "xbox_elite", "tier": "primary", "bt_name": "Steam Deck (Xbox Elite 2)", "native_gyro": False},
+    {"id": "dualsense_edge", "tier": "primary", "bt_name": "Steam Deck (DualSense Edge)", "native_gyro": True},
+    {"id": "dualsense", "tier": "optional", "bt_name": "Steam Deck (DualSense)", "native_gyro": True},
+    {"id": "steam_controller", "tier": "optional", "bt_name": "Steam Deck (Steam Controller)", "native_gyro": True},
+    {"id": "switch_pro", "tier": "optional", "bt_name": "Pro Controller", "native_gyro": False},
+]
+PROFILE_MAP: dict[str, dict] = {p["id"]: p for p in PROFILE_CATALOG}
+
 
 def log(msg: str):
     ts = time.strftime("%H:%M:%S")
@@ -458,7 +468,7 @@ class GamepadAudioReceiver:
 class XboxLinkManager:
     def __init__(self):
         self.lock = threading.Lock()
-        self.lifecycle_lock = threading.Lock()
+        self.lifecycle_lock = threading.RLock()
         self.cfg = self._load_cfg()
         self.backlight = BacklightManager()
         self.proc: subprocess.Popen | None = None
@@ -468,7 +478,8 @@ class XboxLinkManager:
         self.host = ""
         self.target = ""
         self.modal_open = False
-        self.hosts: list[dict] = self._load_hosts()
+        self.all_hosts: list[dict] = self._load_all_hosts()
+        self.hosts: list[dict] = self._filter_hosts(self.all_hosts)
         self.screen_off = False
         self.stream_view = "stream"
         self.error = ""
@@ -513,11 +524,19 @@ class XboxLinkManager:
             pass
 
     def _load_cfg(self) -> dict:
-        defaults = {"auto_screen_off": True, "aod_battery": True, "aod_game_cover": True}
+        defaults = {
+            "profile": DEFAULT_PROFILE,
+            "auto_screen_off": True,
+            "aod_battery": True,
+            "aod_game_cover": True,
+        }
         try:
             with open(CONFIG_FILE) as f:
                 saved = json.load(f)
-            return {**defaults, **{k: v for k, v in saved.items() if k in defaults}}
+            cfg = {**defaults, **{k: v for k, v in saved.items() if k in defaults}}
+            if cfg.get("profile") not in PROFILE_MAP:
+                cfg["profile"] = DEFAULT_PROFILE
+            return cfg
         except (OSError, ValueError):
             return defaults
 
@@ -526,13 +545,51 @@ class XboxLinkManager:
         with open(CONFIG_FILE, "w") as f:
             json.dump(self.cfg, f)
 
-    def _load_hosts(self) -> list[dict]:
+    def _current_profile_id(self) -> str:
+        pid = str(self.cfg.get("profile", DEFAULT_PROFILE))
+        return pid if pid in PROFILE_MAP else DEFAULT_PROFILE
+
+    def _load_all_hosts(self) -> list[dict]:
         try:
             with open(os.path.join(CONFIG_DIR, "hosts.json")) as f:
                 items = json.load(f)
-            return [h for h in items if isinstance(h, dict) and h.get("profile", "xbox_elite") == "xbox_elite"]
+            out: list[dict] = []
+            for h in items:
+                if not isinstance(h, dict) or not h.get("address"):
+                    continue
+                prof = str(h.get("profile") or DEFAULT_PROFILE)
+                if prof not in PROFILE_MAP:
+                    prof = DEFAULT_PROFILE
+                out.append({
+                    "address": str(h.get("address", "")).strip().upper(),
+                    "name": str(h.get("name", "") or h.get("address", "")),
+                    "profile": prof,
+                })
+            return out
         except (OSError, ValueError):
             return []
+
+    def _filter_hosts(self, all_hosts: list[dict], profile_id: str | None = None) -> list[dict]:
+        pid = profile_id or self._current_profile_id()
+        return [h for h in all_hosts if h.get("profile", DEFAULT_PROFILE) == pid]
+
+    def _annotated_all_hosts(self, all_hosts: list[dict], profile_id: str) -> list[dict]:
+        out: list[dict] = []
+        for h in all_hosts:
+            hp = h.get("profile", DEFAULT_PROFILE)
+            pinfo = PROFILE_MAP.get(hp, PROFILE_MAP[DEFAULT_PROFILE])
+            out.append({
+                "address": h.get("address", ""),
+                "name": h.get("name", "") or h.get("address", ""),
+                "profile": hp,
+                "bt_name": pinfo["bt_name"],
+                "compatible": hp == profile_id,
+            })
+        return out
+
+    def _load_hosts(self) -> list[dict]:
+        self.all_hosts = self._load_all_hosts()
+        return self._filter_hosts(self.all_hosts)
 
     def _notify(self):
         cb = self.on_change_cb
@@ -545,15 +602,25 @@ class XboxLinkManager:
     def snapshot(self) -> dict:
         pct, chg = read_battery()
         with self.lock:
+            pid = self._current_profile_id()
+            pinfo = PROFILE_MAP[pid]
             if not self.enabled:
                 self.hosts = self._load_hosts()
+            else:
+                self.all_hosts = self._load_all_hosts()
+            all_hosts_view = self._annotated_all_hosts(self.all_hosts, pid)
             return {
                 "enabled": self.enabled,
                 "state": self.state,
                 "host": self.host,
                 "target": self.target,
                 "modal_open": self.modal_open,
+                "profile": pid,
+                "profile_bt_name": pinfo["bt_name"],
+                "profile_native_gyro": pinfo["native_gyro"],
+                "profiles": PROFILE_CATALOG,
                 "hosts": self.hosts,
+                "all_hosts": all_hosts_view,
                 "screen_off": self.screen_off,
                 "stream_view": self.stream_view,
                 "error": self.error,
@@ -580,6 +647,8 @@ class XboxLinkManager:
         with self.lock:
             if not self.enabled:
                 self.hosts = self._load_hosts()
+            else:
+                self.all_hosts = self._load_all_hosts()
             self.modal_open = True
         self._notify()
 
@@ -703,10 +772,11 @@ class XboxLinkManager:
             self._notify()
             self._start_inhibit()
             self._pause_sdgyrodsu()
-            cmd = list(DAEMON_CMD) + ["--profile", "xbox_elite"]
+            profile_id = self._current_profile_id()
+            cmd = list(DAEMON_CMD) + ["--profile", profile_id]
             if not self.cfg.get("auto_screen_off", True):
                 cmd.append("--no-screen-off")
-            log(f"Starting sdcd Steam Deck Controller daemon (pair={pair}, target={target_address or 'auto'})")
+            log(f"Starting sdcd Steam Deck Controller daemon (profile={profile_id}, pair={pair}, target={target_address or 'auto'})")
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, bufsize=1,
@@ -979,21 +1049,74 @@ class XboxLinkManager:
                 except Exception:
                     pass
 
+    def set_profile(
+        self,
+        profile_id: str,
+        repair_addresses: list[str] | None = None,
+        start_pairing: bool = False,
+    ) -> bool:
+        pid = str(profile_id or "").strip()
+        if pid not in PROFILE_MAP:
+            return False
+        with self.lifecycle_lock:
+            with self.lock:
+                prev_pid = self._current_profile_id()
+                was_enabled = self.enabled
+                self.cfg["profile"] = pid
+                self._save_cfg()
+                self.hosts = self._load_hosts()
+            if prev_pid != pid:
+                log(f"Controller profile switched: {prev_pid} -> {pid}")
+            if was_enabled and (prev_pid != pid or start_pairing):
+                self.stop()
+            for raw_addr in (repair_addresses or []):
+                addr = str(raw_addr or "").strip().upper()
+                if MAC_RE.match(addr):
+                    self.forget_host(addr)
+            with self.lock:
+                self.hosts = self._load_hosts()
+                if start_pairing:
+                    self.modal_open = True
+            self._notify()
+            if start_pairing:
+                self.start(pair=True)
+            elif was_enabled and prev_pid != pid:
+                self.start(pair=False)
+        return True
+
+    def repair_host(self, address: str) -> bool:
+        addr = (address or "").strip().upper()
+        if not MAC_RE.match(addr):
+            return False
+        with self.lifecycle_lock:
+            with self.lock:
+                was_enabled = self.enabled
+            if was_enabled:
+                self.stop()
+            self.forget_host(addr)
+            with self.lock:
+                self.modal_open = True
+            self._notify()
+            self.start(pair=True)
+        return True
+
     def forget_host(self, address: str):
         addr = (address or "").strip().upper()
         if not MAC_RE.match(addr):
             return
         with self.lock:
-            self.hosts = [h for h in self.hosts if str(h.get("address", "")).upper() != addr]
+            all_remaining = [h for h in self._load_all_hosts() if str(h.get("address", "")).upper() != addr]
+            self.all_hosts = all_remaining
+            self.hosts = self._filter_hosts(all_remaining)
             if self.target.upper() == addr:
                 self.target = ""
-            # Persist removal from hosts.json immediately so UI stays consistent even if sdcd is off
+            # Persist removal from hosts.json immediately while preserving hosts of other profiles
             hp = os.path.join(CONFIG_DIR, "hosts.json")
             try:
                 os.makedirs(CONFIG_DIR, exist_ok=True)
                 tmp = hp + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self.hosts, f, indent=2)
+                    json.dump(all_remaining, f, indent=2)
                 os.replace(tmp, hp)
             except OSError:
                 pass
@@ -1019,7 +1142,9 @@ class XboxLinkManager:
             except Exception:
                 pass
         with self.lock:
-            self.hosts = [h for h in self._load_hosts() if str(h.get("address", "")).upper() != addr]
+            all_remaining = [h for h in self._load_all_hosts() if str(h.get("address", "")).upper() != addr]
+            self.all_hosts = all_remaining
+            self.hosts = self._filter_hosts(all_remaining)
         self._notify()
         log(f"Globally forgot Bluetooth device {addr}.")
 
@@ -1086,6 +1211,7 @@ class XboxLinkManager:
                     self.host = ev.get("host", "")
                     self.target = ev.get("target") or ""
                     self.hosts = ev.get("hosts", self.hosts)
+                    self.all_hosts = self._load_all_hosts()
                     self.error = ""
                     if pair_on_ready and not action_sent and self.state in ("idle", "reconnecting", "choose_host"):
                         self._send_locked({"cmd": "pair"})
@@ -1367,16 +1493,32 @@ I18N_JS = (
     return normLang(navigator.language);
   }
   function getStrings(st) {
-    return I18N[getLang(st)] || I18N.en;
+    const loc = I18N[getLang(st)];
+    return loc ? Object.assign({}, I18N.en, loc) : I18N.en;
+  }
+  function getProfileMeta(s, pid) {
+    const id = pid || "xbox_elite";
+    const enMap = (I18N.en && I18N.en.profileMeta) || {};
+    const locMap = (s && s.profileMeta) || {};
+    return Object.assign({}, enMap[id] || enMap.xbox_elite || { name: id, short: "" }, locMap[id] || {});
+  }
+  function fmtStr(tpl, vars) {
+    let out = String(tpl || "");
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) {
+        out = out.split("{" + k + "}").join(String(v == null ? "" : v));
+      }
+    }
+    return out;
   }
 """
 )
 
 QUICKACCESS_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_QA_V9__) return "already";
+  if (window.__XBOX_LINK_QA_V11__) return "already";
   if (window.__xlQaCleanup) { try { window.__xlQaCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_QA_V9__ = true;
+  window.__XBOX_LINK_QA_V11__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-qa-style", "xbox-link-qa-style-v2", "xbox-link-qa-style-v3", "xbox-link-qa-style-v4"]) {
@@ -1839,17 +1981,19 @@ QUICKACCESS_JS = r"""
       else pill.textContent = s.connectBtn;
     }
 
+    const pmeta = getProfileMeta(s, st.profile);
+    const profName = pmeta.name || "Xbox Elite 2";
     const sub = sec.querySelector("#xl-qa-main-sub");
     if (!on) {
-      sub.textContent = "";
-      sub.classList.remove("show");
+      sub.textContent = profName;
+      sub.classList.add("show");
     } else {
-      if (st.state === "connected") sub.textContent = s.connected + " · " + (st.host || "Windows");
-      else if (st.state === "choose_host") sub.textContent = s.chooseHost;
-      else if (st.state === "pairing") sub.textContent = s.pairing;
-      else if (st.state === "reconnecting") sub.textContent = s.connecting;
+      if (st.state === "connected") sub.textContent = s.connected + " · " + (st.host || "Windows") + " · " + profName;
+      else if (st.state === "choose_host") sub.textContent = s.chooseHost + " · " + profName;
+      else if (st.state === "pairing") sub.textContent = s.pairing + " · " + profName;
+      else if (st.state === "reconnecting") sub.textContent = s.connecting + " · " + profName;
       else if (st.state === "error") sub.textContent = st.error || s.error;
-      else sub.textContent = s.starting;
+      else sub.textContent = s.starting + " · " + profName;
       sub.classList.add("show");
     }
 
@@ -1869,19 +2013,19 @@ QUICKACCESS_JS = r"""
     unmountNav();
     sec.remove();
     style.remove();
-    delete window.__XBOX_LINK_QA_V9__;
+    delete window.__XBOX_LINK_QA_V11__;
   };
   mountIntoQuickAccess();
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateQA(st)).catch(() => {});
-  return "installed_qa_v9";
+  return "installed_qa_v10";
 })()
 """
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V26__) return "already";
+  if (window.__XBOX_LINK_BP_V28__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V26__ = true;
+  window.__XBOX_LINK_BP_V28__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -2408,6 +2552,123 @@ BIGPICTURE_JS = r"""
       margin-top: 10px;
       padding-top: 8px;
       border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .xl-bt-dropdown-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 2px;
+      background: rgba(255, 255, 255, 0.12);
+      color: rgb(220, 222, 223);
+      font-size: 14px;
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+    .xl-bt-row-v4.xl-focused .xl-bt-dropdown-pill, .xl-bt-row-v4.gpfocus .xl-bt-dropdown-pill {
+      background: #0e141b;
+      color: #ffffff;
+    }
+    .xl-bt-caret {
+      font-size: 11px;
+      opacity: 0.78;
+    }
+    .xl-modal-row-txt {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+    }
+    .xl-modal-row-sub {
+      font-size: 12px;
+      line-height: 1.3;
+      color: rgba(220, 226, 234, 0.62);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .xl-modal-row.xl-focused .xl-modal-row-sub, .xl-modal-row.gpfocus .xl-modal-row-sub {
+      color: rgba(14, 20, 27, 0.72);
+    }
+    .xl-modal-row.dimmed .xl-modal-row-lbl {
+      opacity: 0.74;
+    }
+    .xl-modal-row.xl-focused.dimmed .xl-modal-row-lbl, .xl-modal-row.gpfocus.dimmed .xl-modal-row-lbl {
+      opacity: 1;
+    }
+    .xl-modal-pill.warn {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fcd34d;
+    }
+    .xl-modal-row.xl-focused .xl-modal-pill.warn, .xl-modal-row.gpfocus .xl-modal-pill.warn {
+      background: #b45309;
+      color: #ffffff;
+    }
+    .xl-modal-warn-box {
+      margin: 12px 24px 8px 24px;
+      padding: 12px 14px;
+      border-radius: 4px;
+      background: rgba(245, 158, 11, 0.13);
+      border: 1px solid rgba(245, 158, 11, 0.36);
+      color: #fde68a;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .xl-modal-warn-step {
+      margin-top: 5px;
+      color: #fffbeb;
+      font-weight: 500;
+    }
+    #xl-modal-box-v10.wide {
+      width: 650px;
+    }
+    .xl-info-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 13px 24px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      color: rgb(225, 228, 232);
+      cursor: pointer;
+      outline: none;
+      transition: background 0.08s ease, color 0.08s ease;
+    }
+    .xl-info-card.xl-focused, .xl-info-card.gpfocus {
+      background: #ffffff;
+      color: #0e141b;
+    }
+    .xl-info-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .xl-info-name {
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .xl-info-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 12.5px;
+      line-height: 1.35;
+      color: rgba(220, 226, 234, 0.78);
+    }
+    .xl-info-card.xl-focused .xl-info-grid, .xl-info-card.gpfocus .xl-info-grid {
+      color: rgba(14, 20, 27, 0.84);
+    }
+    .xl-info-k {
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.92);
+    }
+    .xl-info-card.xl-focused .xl-info-k, .xl-info-card.gpfocus .xl-info-k {
+      color: #0e141b;
+    }
+    .xl-info-card.xl-focused .xl-modal-pill, .xl-info-card.gpfocus .xl-modal-pill {
+      background: #0e141b;
+      color: #ffffff;
     }
   `;
   document.head.appendChild(style);
@@ -3234,7 +3495,7 @@ BIGPICTURE_JS = r"""
   document.body.appendChild(gpOverlay);
   document.body.appendChild(gpOsd);
 
-  // Native SteamOS Connect / Pair Modal
+  // Native SteamOS Unified Modal (Connect/Pair, Profile Selector, Profile Guide, Re-pair Prompt)
   const modalBackdrop = document.createElement("div");
   modalBackdrop.id = "xl-modal-v10";
   modalBackdrop.innerHTML = `
@@ -3243,22 +3504,7 @@ BIGPICTURE_JS = r"""
         <div id="xl-modal-title-v10">Deck controller</div>
         <div id="xl-modal-sub-v10">Connect or pair a device</div>
       </div>
-      <div id="xl-modal-hosts-wrap-v10">
-        <div class="xl-modal-sec-lbl" id="xl-modal-paired-lbl">Paired devices</div>
-        <div id="xl-modal-hosts-list-v10"></div>
-      </div>
-      <div class="xl-modal-sec-lbl" id="xl-modal-new-lbl">Pair new device</div>
-      <div class="xl-modal-row Focusable" id="xl-modal-pair-row-v10" tabindex="0">
-        <div class="xl-modal-row-left">
-          <div class="xl-modal-row-ico">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9"></path>
-            </svg>
-          </div>
-          <div class="xl-modal-row-lbl" id="xl-modal-pair-lbl">Pair new device</div>
-        </div>
-        <div class="xl-modal-pill" id="xl-modal-pair-pill">Pair</div>
-      </div>
+      <div id="xl-modal-body-v10"></div>
       <div id="xl-modal-pair-banner-v10">
         <span class="xl-pulse-dot"></span>
         <span id="xl-modal-pair-banner-txt"></span>
@@ -3277,35 +3523,87 @@ BIGPICTURE_JS = r"""
       </div>
     </div>
   `;
-  modalBackdrop.addEventListener("click", (e) => {
-    if (e.target === modalBackdrop) post("/modal/close");
-  });
-  modalBackdrop.addEventListener("vgp_oncancel", (e) => {
-    e.stopPropagation();
-    e.preventDefault();
-    post("/modal/close");
-  });
-  document.body.appendChild(modalBackdrop);
 
   const modalBox = modalBackdrop.querySelector("#xl-modal-box-v10");
-  const modalHostsWrap = modalBackdrop.querySelector("#xl-modal-hosts-wrap-v10");
-  const modalHostsList = modalBackdrop.querySelector("#xl-modal-hosts-list-v10");
-  const modalPairRow = modalBackdrop.querySelector("#xl-modal-pair-row-v10");
+  const modalBody = modalBackdrop.querySelector("#xl-modal-body-v10");
   const modalCloseRow = modalBackdrop.querySelector("#xl-modal-close-row-v10");
   const modalPairBanner = modalBackdrop.querySelector("#xl-modal-pair-banner-v10");
   const modalPairBannerTxt = modalBackdrop.querySelector("#xl-modal-pair-banner-txt");
 
-  bindActivate(modalPairRow, () => post("/pair"));
-  bindActivate(modalCloseRow, () => post("/modal/close"));
-
   let modalCatchAll = null;
   let modalOpenNow = false;
-  let modalHostSig = "";
-  let modalLang = "";
+  let modalRenderSig = "";
   let modalHostRows = [];
   let modalAllRows = [];
   let modalFocusIdx = 0;
-  let modalSubAction = 0; // 0 = Connect, 1 = Forget (on host rows)
+  let modalSubAction = 0; // 0 = Primary action (Connect/Re-pair), 1 = Forget (on host rows)
+  let localModalMode = ""; // "" | "profile" | "info" | "repair"
+  let infoReturnTo = "";
+  let pendingProfileId = "";
+
+  function closeActiveModal() {
+    if (localModalMode === "repair") {
+      localModalMode = "profile";
+      pendingProfileId = "";
+      syncModal(curState, getStrings(curState));
+      return;
+    }
+    if (localModalMode === "info" && infoReturnTo) {
+      localModalMode = infoReturnTo;
+      infoReturnTo = "";
+      syncModal(curState, getStrings(curState));
+      return;
+    }
+    if (localModalMode) {
+      localModalMode = "";
+      infoReturnTo = "";
+      pendingProfileId = "";
+      syncModal(curState, getStrings(curState));
+      return;
+    }
+    post("/modal/close");
+  }
+
+  function openLocalModal(mode, returnTo) {
+    localModalMode = mode || "";
+    infoReturnTo = returnTo || "";
+    syncModal(curState, getStrings(curState));
+  }
+
+  function requestProfileSwitch(targetPid) {
+    const curPid = curState.profile || "xbox_elite";
+    if (!targetPid || targetPid === curPid) {
+      localModalMode = "";
+      infoReturnTo = "";
+      pendingProfileId = "";
+      syncModal(curState, getStrings(curState));
+      return;
+    }
+    const allHosts = Array.isArray(curState.all_hosts) ? curState.all_hosts : [];
+    const incompatible = allHosts.filter(h => (h.profile || "xbox_elite") !== targetPid);
+    if (incompatible.length > 0) {
+      pendingProfileId = targetPid;
+      localModalMode = "repair";
+      syncModal(curState, getStrings(curState));
+      return;
+    }
+    localModalMode = "";
+    infoReturnTo = "";
+    pendingProfileId = "";
+    post("/profile", { profile: targetPid, start_pairing: false });
+    syncModal(curState, getStrings(curState));
+  }
+
+  modalBackdrop.addEventListener("click", (e) => {
+    if (e.target === modalBackdrop) closeActiveModal();
+  });
+  modalBackdrop.addEventListener("vgp_oncancel", (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    closeActiveModal();
+  });
+  document.body.appendChild(modalBackdrop);
+  bindActivate(modalCloseRow, () => closeActiveModal());
 
   function getFnc() {
     try {
@@ -3453,7 +3751,13 @@ BIGPICTURE_JS = r"""
       if (!modalOpenNow) return false;
       // Allow Steam (27) & QAM (28) to pass through while closing the modal cleanly
       if (btn === 27 || btn === 28) {
-        if (isDown) post("/modal/close");
+        if (isDown) {
+          localModalMode = "";
+          infoReturnTo = "";
+          pendingProfileId = "";
+          post("/modal/close");
+          syncModal(curState, getStrings(curState));
+        }
         return false;
       }
       if (!isDown) return true;
@@ -3478,141 +3782,435 @@ BIGPICTURE_JS = r"""
         return true;
       }
       if (btn === 2) {
-        post("/modal/close");
+        closeActiveModal();
         return true;
       }
       return true;
     });
   }
 
+  function getCatalog(st) {
+    if (st && Array.isArray(st.profiles) && st.profiles.length) return st.profiles;
+    return [
+      { id: "xbox_elite", tier: "primary", bt_name: "Steam Deck (Xbox Elite 2)", native_gyro: false },
+      { id: "dualsense_edge", tier: "primary", bt_name: "Steam Deck (DualSense Edge)", native_gyro: true },
+      { id: "dualsense", tier: "optional", bt_name: "Steam Deck (DualSense)", native_gyro: true },
+      { id: "steam_controller", tier: "optional", bt_name: "Steam Deck (Steam Controller)", native_gyro: true },
+      { id: "switch_pro", tier: "optional", bt_name: "Pro Controller", native_gyro: false },
+    ];
+  }
+
   function syncModal(st, s) {
-    const wantOpen = !!st.modal_open && !(st.enabled && st.screen_off);
-    const hosts = Array.isArray(st.hosts) ? st.hosts : [];
-    const curLang = getLang(st);
-    const hostSig = hosts.map(h => (h.address || "") + ":" + (h.name || "")).join("|");
-
-    modalBox.dir = s.rtl ? "rtl" : "ltr";
-    modalBackdrop.querySelector("#xl-modal-title-v10").textContent = s.section;
-    modalBackdrop.querySelector("#xl-modal-sub-v10").textContent = st.state === "choose_host" ? s.chooseHost : s.modalSub;
-    modalBackdrop.querySelector("#xl-modal-paired-lbl").textContent = s.pairedDevices;
-    modalBackdrop.querySelector("#xl-modal-new-lbl").textContent = s.pair;
-    modalBackdrop.querySelector("#xl-modal-pair-lbl").textContent = s.pair;
-    modalBackdrop.querySelector("#xl-modal-close-lbl").textContent = s.closeBtn;
-
-    const pairPill = modalBackdrop.querySelector("#xl-modal-pair-pill");
-    if (st.enabled && st.state === "pairing") {
-      pairPill.textContent = s.pairing;
-      pairPill.className = "xl-modal-pill active";
-      modalPairBannerTxt.textContent = s.readyPair;
-      modalPairBanner.classList.add("visible");
-    } else {
-      pairPill.textContent = s.pairBtn;
-      pairPill.className = "xl-modal-pill";
-      modalPairBanner.classList.remove("visible");
-    }
-
-    if (!wantOpen) {
+    const blocked = !!(st.enabled && st.screen_off);
+    const mode = blocked ? "" : (localModalMode || (st.modal_open ? "connect" : ""));
+    if (!mode) {
       if (modalOpenNow) {
         modalOpenNow = false;
+        modalRenderSig = "";
         modalBackdrop.classList.remove("visible");
         detachModalInput();
       }
       return;
     }
 
-    const needRebuild = !modalOpenNow || modalHostSig !== hostSig || modalLang !== curLang;
+    const curLang = getLang(st);
+    const curPid = st.profile || "xbox_elite";
+    const catalog = getCatalog(st);
+    const allHosts = Array.isArray(st.all_hosts) ? st.all_hosts : (Array.isArray(st.hosts) ? st.hosts : []);
+    const btName = st.profile_bt_name || "Steam Deck (Xbox Elite 2)";
+    const hostSig = allHosts.map(h => (h.address || "") + ":" + (h.name || "") + ":" + (h.profile || "") + ":" + (h.compatible ? "1" : "0")).join("|");
+    const renderSig = [mode, curLang, curPid, pendingProfileId, hostSig].join("||");
+
+    modalBox.dir = s.rtl ? "rtl" : "ltr";
+    modalBox.classList.toggle("wide", mode === "info");
     modalBackdrop.classList.add("visible");
 
+    const titleEl = modalBackdrop.querySelector("#xl-modal-title-v10");
+    const subEl = modalBackdrop.querySelector("#xl-modal-sub-v10");
+    const closeLbl = modalBackdrop.querySelector("#xl-modal-close-lbl");
+
+    if (mode === "connect") {
+      titleEl.textContent = s.section + " · " + (getProfileMeta(s, curPid).name || curPid);
+      subEl.textContent = st.state === "choose_host" ? s.chooseHost : s.modalSub;
+      closeLbl.textContent = s.closeBtn;
+      if (st.enabled && st.state === "pairing") {
+        modalPairBannerTxt.textContent = fmtStr(s.readyPairFmt || s.readyPair, { bt: btName });
+        modalPairBanner.classList.add("visible");
+      } else {
+        modalPairBanner.classList.remove("visible");
+      }
+    } else if (mode === "profile") {
+      titleEl.textContent = s.profileModalTitle;
+      subEl.textContent = s.profileModalSub;
+      closeLbl.textContent = s.closeBtn;
+      modalPairBanner.classList.remove("visible");
+    } else if (mode === "info") {
+      titleEl.textContent = s.infoModalTitle;
+      subEl.textContent = s.infoModalSub;
+      closeLbl.textContent = s.closeBtn;
+      modalPairBanner.classList.remove("visible");
+    } else if (mode === "repair") {
+      const newMeta = getProfileMeta(s, pendingProfileId);
+      const curMeta = getProfileMeta(s, curPid);
+      titleEl.textContent = s.repairTitle;
+      subEl.textContent = (curMeta.name || curPid) + " → " + (newMeta.name || pendingProfileId);
+      closeLbl.textContent = s.cancelBtn;
+      modalPairBanner.classList.remove("visible");
+    }
+
+    const needRebuild = !modalOpenNow || modalRenderSig !== renderSig;
     if (needRebuild) {
-      const wasOpen = modalOpenNow;
+      const prevMode = modalRenderSig.split("||")[0];
+      const sameView = modalOpenNow && prevMode === mode;
       closeSideMenusBP();
 
-      modalHostsList.innerHTML = "";
+      modalBody.innerHTML = "";
       modalHostRows = [];
-      modalHostsWrap.style.display = hosts.length ? "block" : "none";
-      for (const h of hosts) {
-        const row = document.createElement("div");
-        row.className = "xl-modal-row Focusable";
-        row.tabIndex = 0;
-        row.dataset.addr = h.address || "";
-        row.innerHTML = `
+      const rows = [];
+
+      if (mode === "connect") {
+        if (allHosts.length) {
+          const secLbl = document.createElement("div");
+          secLbl.className = "xl-modal-sec-lbl";
+          secLbl.textContent = s.pairedDevices;
+          modalBody.appendChild(secLbl);
+
+          for (const h of allHosts) {
+            const compat = h.compatible !== false;
+            const hMeta = getProfileMeta(s, h.profile || "xbox_elite");
+            const row = document.createElement("div");
+            row.className = "xl-modal-row Focusable" + (compat ? "" : " dimmed");
+            row.tabIndex = 0;
+            row.dataset.addr = h.address || "";
+            row.dataset.compat = compat ? "1" : "0";
+            row.innerHTML = `
+              <div class="xl-modal-row-left">
+                <div class="xl-modal-row-ico">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                    <path d="M8 21h8M12 17v4"></path>
+                  </svg>
+                </div>
+                <div class="xl-modal-row-txt">
+                  <div class="xl-modal-row-lbl"></div>
+                  <div class="xl-modal-row-sub"></div>
+                </div>
+              </div>
+              <div class="xl-modal-actions">
+                <div class="xl-modal-pill xl-modal-connect"></div>
+                <div class="xl-modal-pill forget xl-modal-forget"></div>
+              </div>
+            `;
+            const connectPill = row.querySelector(".xl-modal-connect");
+            const forgetPill = row.querySelector(".xl-modal-forget");
+            row.querySelector(".xl-modal-row-lbl").textContent = h.name || h.address || "PC";
+            row.querySelector(".xl-modal-row-sub").textContent = compat
+              ? fmtStr(s.pairedAs, { profile: hMeta.name || h.profile })
+              : fmtStr(s.pairedAs, { profile: hMeta.name || h.profile }) + " · " + s.repairNeeded;
+            connectPill.textContent = compat ? s.connectBtn : s.repairPill;
+            if (!compat) connectPill.classList.add("warn");
+            forgetPill.textContent = s.forgetBtn || "Forget";
+            bindActivate(row, () => {
+              if (compat) post("/connect", { address: h.address });
+              else post("/repair", { address: h.address });
+            });
+            let lastForgetAt = 0;
+            const fireForget = () => {
+              const now = Date.now();
+              if (now - lastForgetAt < 350) return;
+              lastForgetAt = now;
+              post("/forget", { address: h.address });
+            };
+            row.__xlFireForget = fireForget;
+            forgetPill.addEventListener("click", (e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              fireForget();
+            });
+            const rowIdx = modalHostRows.length;
+            connectPill.onpointerenter = () => setModalFocus(rowIdx, 0);
+            forgetPill.onpointerenter = () => setModalFocus(rowIdx, 1);
+            modalBody.appendChild(row);
+            modalHostRows.push(row);
+            rows.push(row);
+          }
+        }
+
+        const newLbl = document.createElement("div");
+        newLbl.className = "xl-modal-sec-lbl";
+        newLbl.textContent = s.pair;
+        modalBody.appendChild(newLbl);
+
+        const pairRow = document.createElement("div");
+        pairRow.className = "xl-modal-row Focusable";
+        pairRow.id = "xl-modal-pair-row-v10";
+        pairRow.tabIndex = 0;
+        pairRow.innerHTML = `
           <div class="xl-modal-row-left">
             <div class="xl-modal-row-ico">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2" y="3" width="20" height="14" rx="2"></rect>
-                <path d="M8 21h8M12 17v4"></path>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9"></path>
               </svg>
             </div>
             <div class="xl-modal-row-lbl"></div>
           </div>
-          <div class="xl-modal-actions">
-            <div class="xl-modal-pill xl-modal-connect"></div>
-            <div class="xl-modal-pill forget xl-modal-forget"></div>
-          </div>
+          <div class="xl-modal-pill" id="xl-modal-pair-pill"></div>
         `;
-        const connectPill = row.querySelector(".xl-modal-connect");
-        const forgetPill = row.querySelector(".xl-modal-forget");
-        row.querySelector(".xl-modal-row-lbl").textContent = h.name || h.address || "PC";
-        connectPill.textContent = s.connectBtn;
-        forgetPill.textContent = s.forgetBtn || "Forget";
-        bindActivate(row, () => post("/connect", { address: h.address }));
-        let lastForgetAt = 0;
-        const fireForget = () => {
-          const now = Date.now();
-          if (now - lastForgetAt < 350) return;
-          lastForgetAt = now;
-          post("/forget", { address: h.address });
-        };
-        row.__xlFireForget = fireForget;
-        forgetPill.addEventListener("click", (e) => {
-          e.stopPropagation();
-          e.preventDefault();
-          fireForget();
+        pairRow.querySelector(".xl-modal-row-lbl").textContent = s.pair;
+        bindActivate(pairRow, () => post("/pair"));
+        modalBody.appendChild(pairRow);
+        rows.push(pairRow);
+
+      } else if (mode === "profile") {
+        for (const [tier, heading] of [["primary", s.profilePrimary], ["optional", s.profileOptional]]) {
+          const group = catalog.filter(p => p.tier === tier);
+          if (!group.length) continue;
+          const lbl = document.createElement("div");
+          lbl.className = "xl-modal-sec-lbl";
+          lbl.textContent = heading;
+          modalBody.appendChild(lbl);
+
+          for (const p of group) {
+            const pmeta = getProfileMeta(s, p.id);
+            const isActive = p.id === curPid;
+            const row = document.createElement("div");
+            row.className = "xl-modal-row Focusable";
+            row.tabIndex = 0;
+            row.innerHTML = `
+              <div class="xl-modal-row-left">
+                <div class="xl-modal-row-ico">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="6" width="20" height="12" rx="6"></rect>
+                    <path d="M6 12h4M8 10v4"></path>
+                    <circle cx="15.5" cy="11" r="1" fill="currentColor" stroke="none"></circle>
+                    <circle cx="17.5" cy="13" r="1" fill="currentColor" stroke="none"></circle>
+                  </svg>
+                </div>
+                <div class="xl-modal-row-txt">
+                  <div class="xl-modal-row-lbl"></div>
+                  <div class="xl-modal-row-sub"></div>
+                </div>
+              </div>
+              <div class="xl-modal-pill"></div>
+            `;
+            row.querySelector(".xl-modal-row-lbl").textContent = pmeta.name || p.id;
+            row.querySelector(".xl-modal-row-sub").textContent = pmeta.short || p.bt_name;
+            const pill = row.querySelector(".xl-modal-pill");
+            pill.textContent = isActive ? s.profileActive : s.actSelect;
+            if (isActive) pill.classList.add("ok");
+            bindActivate(row, () => requestProfileSwitch(p.id));
+            modalBody.appendChild(row);
+            rows.push(row);
+          }
+        }
+
+        const guideRow = document.createElement("div");
+        guideRow.className = "xl-modal-row Focusable";
+        guideRow.tabIndex = 0;
+        guideRow.style.marginTop = "6px";
+        guideRow.style.borderTop = "1px solid rgba(255,255,255,0.06)";
+        guideRow.innerHTML = `
+          <div class="xl-modal-row-left">
+            <div class="xl-modal-row-ico">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"></circle>
+                <line x1="12" y1="16" x2="12" y2="12"></line>
+                <line x1="12" y1="8" x2="12.01" y2="8"></line>
+              </svg>
+            </div>
+            <div class="xl-modal-row-lbl"></div>
+          </div>
+          <div class="xl-modal-pill active"></div>
+        `;
+        guideRow.querySelector(".xl-modal-row-lbl").textContent = s.profileGuideRow;
+        guideRow.querySelector(".xl-modal-pill").textContent = s.profileInfoBtn;
+        bindActivate(guideRow, () => openLocalModal("info", "profile"));
+        modalBody.appendChild(guideRow);
+        rows.push(guideRow);
+
+      } else if (mode === "info") {
+        for (const [tier, heading] of [["primary", s.profilePrimary], ["optional", s.profileOptional]]) {
+          const group = catalog.filter(p => p.tier === tier);
+          if (!group.length) continue;
+          const lbl = document.createElement("div");
+          lbl.className = "xl-modal-sec-lbl";
+          lbl.textContent = heading;
+          modalBody.appendChild(lbl);
+
+          for (const p of group) {
+            const pmeta = getProfileMeta(s, p.id);
+            const isActive = p.id === curPid;
+            const card = document.createElement("div");
+            card.className = "xl-info-card Focusable";
+            card.tabIndex = 0;
+            card.innerHTML = `
+              <div class="xl-info-head">
+                <div class="xl-info-name"></div>
+                <div class="xl-modal-pill"></div>
+              </div>
+              <div class="xl-info-grid">
+                <div><span class="xl-info-k"></span> <span class="xl-info-v-gyro"></span></div>
+                <div><span class="xl-info-k"></span> <span class="xl-info-v-back"></span></div>
+                <div><span class="xl-info-k"></span> <span class="xl-info-v-pads"></span></div>
+                <div><span class="xl-info-k"></span> <span class="xl-info-v-batt"></span></div>
+                <div><span class="xl-info-k"></span> <span class="xl-info-v-best"></span></div>
+              </div>
+            `;
+            card.querySelector(".xl-info-name").textContent = pmeta.name || p.id;
+            const pill = card.querySelector(".xl-modal-pill");
+            pill.textContent = isActive ? s.infoSelectedBtn : s.infoSelectBtn;
+            if (isActive) pill.classList.add("ok");
+            const ks = card.querySelectorAll(".xl-info-k");
+            ks[0].textContent = s.infoGyroLbl + ":";
+            ks[1].textContent = s.infoBackLbl + ":";
+            ks[2].textContent = s.infoPadsLbl + ":";
+            ks[3].textContent = s.infoBattLbl + ":";
+            ks[4].textContent = s.infoBestLbl + ":";
+            card.querySelector(".xl-info-v-gyro").textContent = pmeta.gyro || "";
+            card.querySelector(".xl-info-v-back").textContent = pmeta.back || "";
+            card.querySelector(".xl-info-v-pads").textContent = pmeta.pads || "";
+            card.querySelector(".xl-info-v-batt").textContent = pmeta.batt || "";
+            card.querySelector(".xl-info-v-best").textContent = pmeta.best || "";
+            bindActivate(card, () => requestProfileSwitch(p.id));
+            modalBody.appendChild(card);
+            rows.push(card);
+          }
+        }
+
+      } else if (mode === "repair") {
+        const targetInfo = catalog.find(p => p.id === pendingProfileId) || catalog[0];
+        const incompatible = allHosts.filter(h => (h.profile || "xbox_elite") !== pendingProfileId);
+        const oldNames = Array.from(new Set(incompatible.map(h => h.bt_name || "Steam Deck (Xbox Elite 2)"))).join(" / ");
+        const newBt = (targetInfo && targetInfo.bt_name) || pendingProfileId;
+        const addrs = incompatible.map(h => h.address).filter(Boolean);
+
+        const warn = document.createElement("div");
+        warn.className = "xl-modal-warn-box";
+        warn.innerHTML = `
+          <div class="xl-w-intro"></div>
+          <div class="xl-modal-warn-step xl-w-s1"></div>
+          <div class="xl-modal-warn-step xl-w-s2"></div>
+        `;
+        warn.querySelector(".xl-w-intro").textContent = s.repairIntro;
+        warn.querySelector(".xl-w-s1").textContent = fmtStr(s.repairStep1, { old: oldNames });
+        warn.querySelector(".xl-w-s2").textContent = fmtStr(s.repairStep2, { new: newBt });
+        modalBody.appendChild(warn);
+
+        const repairNowRow = document.createElement("div");
+        repairNowRow.className = "xl-modal-row Focusable";
+        repairNowRow.tabIndex = 0;
+        repairNowRow.innerHTML = `
+          <div class="xl-modal-row-left">
+            <div class="xl-modal-row-ico">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9"></path>
+              </svg>
+            </div>
+            <div class="xl-modal-row-txt">
+              <div class="xl-modal-row-lbl"></div>
+              <div class="xl-modal-row-sub"></div>
+            </div>
+          </div>
+          <div class="xl-modal-pill active"></div>
+        `;
+        repairNowRow.querySelector(".xl-modal-row-lbl").textContent = s.repairNowBtn;
+        repairNowRow.querySelector(".xl-modal-row-sub").textContent = s.repairNowDesc;
+        repairNowRow.querySelector(".xl-modal-pill").textContent = s.pairBtn;
+        bindActivate(repairNowRow, () => {
+          const target = pendingProfileId;
+          localModalMode = "";
+          infoReturnTo = "";
+          pendingProfileId = "";
+          post("/profile", { profile: target, repair_addresses: addrs, start_pairing: true });
+          syncModal(curState, getStrings(curState));
         });
-        const rowIdx = modalHostRows.length;
-        connectPill.onpointerenter = () => setModalFocus(rowIdx, 0);
-        forgetPill.onpointerenter = () => setModalFocus(rowIdx, 1);
-        modalHostsList.appendChild(row);
-        modalHostRows.push(row);
+        modalBody.appendChild(repairNowRow);
+        rows.push(repairNowRow);
+
+        const switchOnlyRow = document.createElement("div");
+        switchOnlyRow.className = "xl-modal-row Focusable";
+        switchOnlyRow.tabIndex = 0;
+        switchOnlyRow.innerHTML = `
+          <div class="xl-modal-row-left">
+            <div class="xl-modal-row-ico">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </div>
+            <div class="xl-modal-row-txt">
+              <div class="xl-modal-row-lbl"></div>
+              <div class="xl-modal-row-sub"></div>
+            </div>
+          </div>
+          <div class="xl-modal-pill"></div>
+        `;
+        switchOnlyRow.querySelector(".xl-modal-row-lbl").textContent = s.repairOnlyBtn;
+        switchOnlyRow.querySelector(".xl-modal-row-sub").textContent = s.repairOnlyDesc;
+        switchOnlyRow.querySelector(".xl-modal-pill").textContent = s.actSelect;
+        bindActivate(switchOnlyRow, () => {
+          const target = pendingProfileId;
+          localModalMode = "";
+          infoReturnTo = "";
+          pendingProfileId = "";
+          post("/profile", { profile: target, start_pairing: false });
+          syncModal(curState, getStrings(curState));
+        });
+        modalBody.appendChild(switchOnlyRow);
+        rows.push(switchOnlyRow);
       }
 
-      modalAllRows = [...modalHostRows, modalPairRow, modalCloseRow];
+      modalAllRows = [...rows, modalCloseRow];
       for (let i = 0; i < modalAllRows.length; i++) {
         const idx = i;
         modalAllRows[i].onpointerenter = () => setModalFocus(idx, 0);
       }
       modalOpenNow = true;
-      modalHostSig = hostSig;
-      modalLang = curLang;
-      setModalFocus(wasOpen ? Math.min(modalFocusIdx, modalAllRows.length - 1) : 0, 0);
+      modalRenderSig = renderSig;
+      setModalFocus(sameView ? Math.min(modalFocusIdx, modalAllRows.length - 1) : 0, 0);
       attachModalInput();
     } else if (!modalCatchAll) {
       attachModalInput();
     }
 
-    const tgt = (st.target || "").toUpperCase();
-    for (const row of modalHostRows) {
-      const addr = (row.dataset.addr || "").toUpperCase();
-      const pill = row.querySelector(".xl-modal-connect");
-      if (st.enabled && st.state === "connected" && addr && addr === tgt) {
-        pill.textContent = s.connected;
-        pill.className = "xl-modal-pill xl-modal-connect ok";
-      } else if (st.enabled && (st.state === "reconnecting" || st.state === "starting") && addr && addr === tgt) {
-        pill.textContent = s.connecting;
-        pill.className = "xl-modal-pill xl-modal-connect active";
-      } else {
-        pill.textContent = s.connectBtn;
-        pill.className = "xl-modal-pill xl-modal-connect";
+    if (mode === "connect") {
+      const pairPill = modalBody.querySelector("#xl-modal-pair-pill");
+      if (pairPill) {
+        if (st.enabled && st.state === "pairing") {
+          pairPill.textContent = s.pairing;
+          pairPill.className = "xl-modal-pill active";
+        } else {
+          pairPill.textContent = s.pairBtn;
+          pairPill.className = "xl-modal-pill";
+        }
       }
-      const fPill = row.querySelector(".xl-modal-forget");
-      if (fPill) fPill.textContent = s.forgetBtn || "Forget";
+      const tgt = (st.target || "").toUpperCase();
+      for (const row of modalHostRows) {
+        const addr = (row.dataset.addr || "").toUpperCase();
+        const compat = row.dataset.compat === "1";
+        const pill = row.querySelector(".xl-modal-connect");
+        if (!compat) {
+          pill.textContent = s.repairPill;
+          pill.className = "xl-modal-pill xl-modal-connect warn";
+        } else if (st.enabled && st.state === "connected" && addr && addr === tgt) {
+          pill.textContent = s.connected;
+          pill.className = "xl-modal-pill xl-modal-connect ok";
+        } else if (st.enabled && (st.state === "reconnecting" || st.state === "starting") && addr && addr === tgt) {
+          pill.textContent = s.connecting;
+          pill.className = "xl-modal-pill xl-modal-connect active";
+        } else {
+          pill.textContent = s.connectBtn;
+          pill.className = "xl-modal-pill xl-modal-connect";
+        }
+        const fPill = row.querySelector(".xl-modal-forget");
+        if (fPill) fPill.textContent = s.forgetBtn || "Forget";
+      }
     }
   }
 
   function onModalKeyDown(e) {
     if (!modalOpenNow) return;
     if (e.key === "Escape") {
-      e.stopPropagation(); e.preventDefault(); post("/modal/close");
+      e.stopPropagation(); e.preventDefault(); closeActiveModal();
     } else if (e.key === "ArrowUp") {
       e.stopPropagation(); e.preventDefault(); setModalFocus(modalFocusIdx - 1, 0);
     } else if (e.key === "ArrowDown") {
@@ -3650,6 +4248,44 @@ BIGPICTURE_JS = r"""
         </div>
       </div>
       <div class="xl-bt-sw" id="xl-bt-main-sw"><div class="xl-bt-sw-thumb"></div></div>
+    </div>
+    <div class="xl-bt-row-v4 Focusable" id="xl-bt-profile-v4" tabindex="0">
+      <div class="xl-bt-left">
+        <div class="xl-bt-ico">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="4" y1="21" x2="4" y2="14"></line>
+            <line x1="4" y1="10" x2="4" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="12"></line>
+            <line x1="12" y1="8" x2="12" y2="3"></line>
+            <line x1="20" y1="21" x2="20" y2="16"></line>
+            <line x1="20" y1="12" x2="20" y2="3"></line>
+            <line x1="1" y1="14" x2="7" y2="14"></line>
+            <line x1="9" y1="8" x2="15" y2="8"></line>
+            <line x1="17" y1="16" x2="23" y2="16"></line>
+          </svg>
+        </div>
+        <div class="xl-bt-txt">
+          <div class="xl-bt-lbl" id="xl-bt-profile-lbl">Controller profile</div>
+          <div class="xl-bt-desc" id="xl-bt-profile-desc"></div>
+        </div>
+      </div>
+      <div class="xl-bt-dropdown-pill"><span id="xl-bt-profile-val">Xbox Elite 2</span><span class="xl-bt-caret">▾</span></div>
+    </div>
+    <div class="xl-bt-row-v4 Focusable" id="xl-bt-pinfo-v4" tabindex="0">
+      <div class="xl-bt-left">
+        <div class="xl-bt-ico">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="12" y1="16" x2="12" y2="12"></line>
+            <line x1="12" y1="8" x2="12.01" y2="8"></line>
+          </svg>
+        </div>
+        <div class="xl-bt-txt">
+          <div class="xl-bt-lbl" id="xl-bt-pinfo-lbl">Profile guide &amp; recommendations</div>
+          <div class="xl-bt-desc" id="xl-bt-pinfo-desc"></div>
+        </div>
+      </div>
+      <div class="xl-bt-action-pill" id="xl-bt-pinfo-btn">More info</div>
     </div>
     <div class="xl-bt-row-v4 Focusable" id="xl-bt-cover-v4" tabindex="0">
       <div class="xl-bt-left">
@@ -3703,11 +4339,15 @@ BIGPICTURE_JS = r"""
   let curState = {};
   let loadedCoverVer = -1;
   const btMainRow = btSec.querySelector("#xl-bt-main-v4");
+  const btProfileRow = btSec.querySelector("#xl-bt-profile-v4");
+  const btPInfoRow = btSec.querySelector("#xl-bt-pinfo-v4");
   const btCoverRow = btSec.querySelector("#xl-bt-cover-v4");
   const btAodRow = btSec.querySelector("#xl-bt-aod-v4");
   const btPairRow = btSec.querySelector("#xl-bt-pair-v4");
 
   bindActivate(btMainRow, () => post(curState.enabled ? "/stop" : "/start"));
+  bindActivate(btProfileRow, () => openLocalModal("profile", ""));
+  bindActivate(btPInfoRow, () => openLocalModal("info", ""));
   bindActivate(btCoverRow, () => post("/option", { key: "aod_game_cover", value: !curState.aod_game_cover }));
   bindActivate(btAodRow, () => post("/option", { key: "aod_battery", value: !curState.aod_battery }));
   bindActivate(btPairRow, () => post("/modal/open"));
@@ -3804,6 +4444,16 @@ BIGPICTURE_JS = r"""
         scrollIntoViewWhenChildFocused: true,
         actionDescriptionMap: { 1: s.actToggle },
       });
+      const rProf = regNav(tree, containerNode, btProfileRow, {
+        focusable: true, noFocusRing: true, navKey: "xl_bt_profile",
+        scrollIntoViewWhenChildFocused: true,
+        actionDescriptionMap: { 1: s.actSelect },
+      });
+      const rInfo = regNav(tree, containerNode, btPInfoRow, {
+        focusable: true, noFocusRing: true, navKey: "xl_bt_pinfo",
+        scrollIntoViewWhenChildFocused: true,
+        actionDescriptionMap: { 1: s.actInfo },
+      });
       const r2 = regNav(tree, containerNode, btCoverRow, {
         focusable: true, noFocusRing: true, navKey: "xl_bt_cover",
         scrollIntoViewWhenChildFocused: true,
@@ -3819,7 +4469,7 @@ BIGPICTURE_JS = r"""
         scrollIntoViewWhenChildFocused: true,
         actionDescriptionMap: { 1: s.actPair },
       });
-      btNavCleanups = [r4.cleanup, r3.cleanup, r2.cleanup, r1.cleanup];
+      btNavCleanups = [r4.cleanup, r3.cleanup, r2.cleanup, rInfo.cleanup, rProf.cleanup, r1.cleanup];
       btMountedParentNode = containerNode;
       btMountedLang = curLang;
       if (containerNode.EnsureChildrenSorted) containerNode.EnsureChildrenSorted(true);
@@ -3833,17 +4483,25 @@ BIGPICTURE_JS = r"""
     const s = getStrings(curState);
     const on = !!st.enabled;
     const dimmed = on && !!st.screen_off;
+    const pmeta = getProfileMeta(s, st.profile);
+    const btName = st.profile_bt_name || "Steam Deck (Xbox Elite 2)";
     btSec.dir = s.rtl ? "rtl" : "ltr";
 
     // 1. Update Settings -> Bluetooth native rows
     btSec.querySelector("#xl-bt-hdr-v4").textContent = s.section;
     btSec.querySelector("#xl-bt-main-lbl").textContent = s.main;
+    btSec.querySelector("#xl-bt-profile-lbl").textContent = s.profileLbl;
+    btSec.querySelector("#xl-bt-profile-desc").textContent = pmeta.short || btName;
+    btSec.querySelector("#xl-bt-profile-val").textContent = pmeta.name || "Xbox Elite 2";
+    btSec.querySelector("#xl-bt-pinfo-lbl").textContent = s.profileInfoLbl;
+    btSec.querySelector("#xl-bt-pinfo-desc").textContent = s.profileInfoDesc;
+    btSec.querySelector("#xl-bt-pinfo-btn").textContent = s.profileInfoBtn;
     btSec.querySelector("#xl-bt-cover-lbl").textContent = s.cover;
     btSec.querySelector("#xl-bt-cover-desc").textContent = s.coverDesc;
     btSec.querySelector("#xl-bt-aod-lbl").textContent = s.aod;
     btSec.querySelector("#xl-bt-aod-desc").textContent = s.aodDesc;
     btSec.querySelector("#xl-bt-pair-lbl").textContent = s.pair;
-    btSec.querySelector("#xl-bt-pair-desc").textContent = s.pairDesc;
+    btSec.querySelector("#xl-bt-pair-desc").textContent = fmtStr(s.pairDescFmt || s.pairDesc, { bt: btName });
     btSec.querySelector("#xl-bt-pair-btn").textContent = s.pairBtn;
 
     btSec.querySelector("#xl-bt-main-sw").classList.toggle("on", on);
@@ -3852,9 +4510,9 @@ BIGPICTURE_JS = r"""
 
     const mainDesc = btSec.querySelector("#xl-bt-main-desc");
     if (!on) mainDesc.textContent = s.mainDesc;
-    else if (st.state === "connected") mainDesc.textContent = s.connected + " · " + (st.host || "Windows");
+    else if (st.state === "connected") mainDesc.textContent = s.connected + " · " + (st.host || "Windows") + " · " + (pmeta.name || "");
     else if (st.state === "choose_host") mainDesc.textContent = s.chooseHost;
-    else if (st.state === "pairing") mainDesc.textContent = s.readyPair;
+    else if (st.state === "pairing") mainDesc.textContent = fmtStr(s.readyPairFmt || s.readyPair, { bt: btName });
     else if (st.state === "error") mainDesc.textContent = st.error || s.error;
     else mainDesc.textContent = s.connecting;
     tryMountBluetoothSettings();
@@ -4031,10 +4689,10 @@ BIGPICTURE_JS = r"""
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V26__;
+    delete window.__XBOX_LINK_BP_V28__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v26";
+  return "installed_bp_v28";
 })()
 """
 
@@ -4413,6 +5071,40 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 else:
                     threading.Thread(target=mgr.forget_all, daemon=True).start()
                 self._reply(200, b"ok")
+            elif path == "/profile":
+                try:
+                    d = json.loads(raw.decode())
+                    pid = str(d.get("profile", "")).strip()
+                    if pid not in PROFILE_MAP:
+                        self._reply(400)
+                        return
+                    repair_addrs = d.get("repair_addresses")
+                    if not isinstance(repair_addrs, list):
+                        repair_addrs = None
+                    start_pairing = bool(d.get("start_pairing", False))
+                    threading.Thread(
+                        target=mgr.set_profile,
+                        kwargs={
+                            "profile_id": pid,
+                            "repair_addresses": repair_addrs,
+                            "start_pairing": start_pairing,
+                        },
+                        daemon=True,
+                    ).start()
+                    self._reply(200, b"ok")
+                except Exception:
+                    self._reply(400)
+            elif path == "/repair":
+                try:
+                    d = json.loads(raw.decode())
+                    addr = str(d.get("address", "")).strip()
+                    if not addr:
+                        self._reply(400)
+                        return
+                    threading.Thread(target=mgr.repair_host, args=(addr,), daemon=True).start()
+                    self._reply(200, b"ok")
+                except Exception:
+                    self._reply(400)
             elif path == "/option":
                 try:
                     d = json.loads(raw.decode())

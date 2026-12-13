@@ -53,6 +53,9 @@ class Profile:
     # Wired (USB gadget) support: the controller's USB HID descriptor, or empty if
     # this type only works over Bluetooth.
     usb_descriptor: bytes = b""
+    # Whether the emulated controller protocol natively transmits IMU gyro/accel data
+    # to the host (when True, the daemon skips the Wi-Fi Cemuhook DSU server).
+    native_gyro: bool = False
 
     def new_encoder(self) -> Encoder:
         raise NotImplementedError

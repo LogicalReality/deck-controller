@@ -135,12 +135,13 @@ class SteamController(Profile):
     label = "Steam Controller (trackpads, back buttons)"
     vendor_id = 0x28DE
     product_id = 0x1303
-    bt_name = "Steam Controller"
+    bt_name = "Steam Deck (Steam Controller)"
     service_name = "Steam Controller"
     provider = "Valve"
     descriptor = DESCRIPTOR
     host_haptics = True
     qam_button = True
+    native_gyro = True
 
     def __init__(self):
         self.command = bytes(2)  # last feature command from the host, without the report ID

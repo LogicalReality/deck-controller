@@ -13,7 +13,8 @@ DEFAULT_PROFILE = "dualsense_edge"
 def profile_list() -> list[dict]:
     """The types for the frontend. usb: the type also works over a USB cable.
     qam: the type has a ⋯ button the Deck's can be passed on to."""
-    return [{"id": p.id, "label": p.label, "usb": bool(p.usb_descriptor), "qam": p.qam_button}
+    return [{"id": p.id, "label": p.label, "bt_name": p.bt_name,
+             "usb": bool(p.usb_descriptor), "qam": p.qam_button, "native_gyro": p.native_gyro}
             for p in PROFILES.values()]
 
 

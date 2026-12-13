@@ -589,12 +589,15 @@ class Daemon:
             self.screen_off = self.options["screen_off"]
             self.stream_view = "stream" if self.screen_off else "off"
             self.emit_state()
-            mac = (self.adapter.mac_bytes if (self.adapter and len(self.adapter.mac_bytes) == 6)
-                   else bt_address_bytes())
-            dsu = DsuServer(mac=mac, battery=self.battery)
-            dsu.set_battery(self.battery)
-            dsu.start()
-            self.dsu = dsu
+            if not self.profile.native_gyro:
+                mac = (self.adapter.mac_bytes if (self.adapter and len(self.adapter.mac_bytes) == 6)
+                       else bt_address_bytes())
+                dsu = DsuServer(mac=mac, battery=self.battery)
+                dsu.set_battery(self.battery)
+                dsu.start()
+                self.dsu = dsu
+            else:
+                log.info("Skipping DSU server: profile %s sends native gyro over Bluetooth", self.profile.id)
             self.keepalive.set_active(True)
             threading.Thread(target=self._read_deck, args=(link, deck, latest), daemon=True,
                              name="deck-reader").start()

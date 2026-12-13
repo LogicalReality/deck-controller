@@ -275,8 +275,8 @@ class Xbox(Profile):
     vendor_id = 0x045E
     product_id = 0x0B05
     version = 0x0515
-    bt_name = "Steam Deck Controller"
-    service_name = "Steam Deck Controller"
+    bt_name = "Steam Deck (Xbox Elite 2)"
+    service_name = "Steam Deck (Xbox Elite 2)"
     provider = "Microsoft"
     descriptor = DESCRIPTOR
     # Xbox has no IMU: send immediately on any button/stick/trigger change (urgent, <1ms),

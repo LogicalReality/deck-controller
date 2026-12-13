@@ -161,11 +161,12 @@ class DualSenseEncoder(Encoder):
 
 class DualSense(Profile):
     vendor_id = 0x054C
-    bt_name = "DualSense Wireless Controller"
+    bt_name = "Steam Deck (DualSense)"
     service_name = "Wireless Controller"
     provider = "Sony Interactive Entertainment"
     descriptor = DESCRIPTOR
     usb_descriptor = USB_DESCRIPTOR
+    native_gyro = True
 
     def __init__(self, edge: bool = False):
         self.edge = edge
@@ -173,7 +174,7 @@ class DualSense(Profile):
         self.label = "PS5 Edge (back buttons)" if edge else "PS5"
         self.product_id = 0x0DF2 if edge else 0x0CE6
         if edge:
-            self.bt_name = "DualSense Edge Wireless Controller"
+            self.bt_name = "Steam Deck (DualSense Edge)"
 
     def new_encoder(self) -> Encoder:
         return DualSenseEncoder(self.edge)
