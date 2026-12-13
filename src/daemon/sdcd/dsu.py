@@ -5,7 +5,9 @@ Python standard library so Cemu can read the Steam Deck's native gyroscope and
 accelerometer directly without external dependencies.
 """
 import errno
+import json
 import logging
+import os
 import random
 import socket
 import struct
@@ -35,17 +37,22 @@ CONN_NONE = 0
 CONN_BLUETOOTH = 2
 
 SUBSCRIBER_TIMEOUT_S = 5.0
-MIN_SEND_INTERVAL_S = 0.005  # 200 Hz cap
+MIN_SEND_INTERVAL_S = 0.0035  # allow native 250 Hz (4 ms) Steam Deck IMU reports
+PEERS_PATH = "/run/sdcd-dsu-peers.json"
+PEER_MAX_AGE_S = 21600.0  # 6 hours; /run clears automatically on reboot
+RECONNECT_PROBE_S = 2.0   # brief wakeup window for clients like Cemu 2.6 without retry timers
 
 # Steam Deck IMU raw scale factors
 ACCEL_LSB_PER_G = 16384.0
 GYRO_LSB_PER_DEG_S = 16.384
+GYRO_DEADZONE = 8       # raw LSB (~0.49 deg/s) to eliminate micro-jitter at rest
+ACCEL_SMOOTH_DELTA = 0x1FF
 
-# Axis sign calibration multipliers:
+# Axis sign calibration multipliers (matching kmicki/SteamDeckGyroDSU):
 #   accel -> (ax from d.ax, ay from d.az, az from d.ay)
 #   gyro  -> (pitch from d.gx, yaw from d.gz, roll from d.gy)
 ACCEL_SIGN = (-1.0, -1.0, 1.0)
-GYRO_SIGN = (1.0, -1.0, -1.0)
+GYRO_SIGN = (1.0, -1.0, 1.0)
 
 
 def _detect_lan_ipv4s() -> list[str]:
@@ -114,10 +121,12 @@ class DsuServer:
         battery: Battery | None = None,
         host: str = "0.0.0.0",
         port: int = DSU_PORT,
+        peers_path: str | None = PEERS_PATH,
     ):
         self.host = host
         self.port = port
         self.bound_host = host
+        self.peers_path = peers_path
         self.mac = mac[:6].ljust(6, b"\x00")
         self.server_id = random.randint(1, 0xFFFFFFFF)
         self._battery_code = battery_to_dsu_code(battery or Battery())
@@ -126,11 +135,81 @@ class DsuServer:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._subscribers: dict[tuple[str, int], float] = {}
+        self._confirmed_peers: set[tuple[str, int]] = set()
         self._packet_num = 0
         self._last_send = 0.0
+        self._accel_smooth: list[float] | None = None
 
     def set_battery(self, battery: Battery):
         self._battery_code = battery_to_dsu_code(battery)
+
+    def _load_recent_peers(self) -> list[tuple[str, int]]:
+        if not self.peers_path:
+            return []
+        try:
+            with open(self.peers_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, ValueError):
+            return []
+        if not isinstance(raw, list):
+            return []
+        cutoff = time.time() - PEER_MAX_AGE_S
+        peers: list[tuple[str, int]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            ip = item.get("ip")
+            port = item.get("port")
+            ts = item.get("ts", 0)
+            if (
+                isinstance(ip, str)
+                and isinstance(port, int)
+                and 0 < port <= 65535
+                and isinstance(ts, (int, float))
+                and ts >= cutoff
+                and (ip, port) not in peers
+            ):
+                peers.append((ip, port))
+        return peers[:4]
+
+    def _record_peer(self, addr: tuple[str, int]):
+        if not self.peers_path:
+            return
+        now = time.time()
+        peers = [p for p in self._load_recent_peers() if p != addr]
+        entries = [{"ip": addr[0], "port": addr[1], "ts": now}] + [
+            {"ip": p[0], "port": p[1], "ts": now} for p in peers[:3]
+        ]
+        tmp_path = f"{self.peers_path}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(entries, f)
+            os.replace(tmp_path, self.peers_path)
+        except OSError:
+            pass
+
+    def _wake_recent_peers(self):
+        sock = self._sock
+        if sock is None:
+            return
+        peers = self._load_recent_peers()
+        if not peers:
+            return
+        probe_until = time.monotonic() + RECONNECT_PROBE_S
+        info_pkt = self._build_packet(MSG_PORTS_INFO, self._slot_header(0) + b"\x00")
+        with self._lock:
+            for addr in peers:
+                self._subscribers.setdefault(addr, probe_until)
+        for addr in peers:
+            try:
+                sock.sendto(info_pkt, addr)
+            except OSError:
+                pass
+        log.info(
+            "Sent DSU wakeup probe to %d recent client(s): %s",
+            len(peers),
+            ", ".join(f"{ip}:{p}" for ip, p in peers),
+        )
 
     def start(self):
         if self._sock is not None:
@@ -176,6 +255,7 @@ class DsuServer:
         self._thread = threading.Thread(target=self._recv_loop, daemon=True, name="dsu-server")
         self._thread.start()
         log.info("DSU motion server listening on %s:%d (MAC=%s)", bound_host, self.port, self.mac.hex(":"))
+        self._wake_recent_peers()
 
     def stop(self):
         self._stop_ev.set()
@@ -192,6 +272,8 @@ class DsuServer:
             t.join(timeout=1.5)
         with self._lock:
             self._subscribers.clear()
+            self._confirmed_peers.clear()
+        self._accel_smooth = None
 
     def _build_packet(self, msg_type: int, payload: bytes) -> bytes:
         body_len = 4 + len(payload)
@@ -241,8 +323,8 @@ class DsuServer:
             return
 
         if msg_type == MSG_VERSION:
-            # 16 header + 4 msg_type + 2 version = 22 bytes total
-            pkt = self._build_packet(MSG_VERSION, struct.pack("<H", DSU_VERSION))
+            # 16 header + 4 msg_type + 2 version + 2 zero pad = 24 bytes (matches Cemu VersionResponse)
+            pkt = self._build_packet(MSG_VERSION, struct.pack("<HH", DSU_VERSION, 0))
             try:
                 sock.sendto(pkt, addr)
             except OSError:
@@ -272,8 +354,15 @@ class DsuServer:
             subscribe_slot = bool(flags & 1) and slot == 0
             subscribe_mac = bool(flags & 2) and mac == self.mac
             if subscribe_all or subscribe_slot or subscribe_mac:
+                is_new = False
                 with self._lock:
                     self._subscribers[addr] = time.monotonic() + SUBSCRIBER_TIMEOUT_S
+                    if addr not in self._confirmed_peers:
+                        self._confirmed_peers.add(addr)
+                        is_new = True
+                if is_new:
+                    log.info("DSU subscriber connected: %s:%d", addr[0], addr[1])
+                    self._record_peer(addr)
 
     def _recv_loop(self):
         while not self._stop_ev.is_set():
@@ -284,9 +373,23 @@ class DsuServer:
                 data, addr = sock.recvfrom(1024)
             except socket.timeout:
                 continue
-            except OSError:
-                return
+            except OSError as e:
+                if self._stop_ev.is_set() or e.errno in (errno.EBADF, errno.ENOTSOCK):
+                    return
+                continue
             self._handle_packet(data, addr)
+
+    def _smooth_accel(self, raw_x: int, raw_y: int, raw_z: int) -> tuple[float, float, float]:
+        if self._accel_smooth is None:
+            self._accel_smooth = [float(raw_x), float(raw_y), float(raw_z)]
+            return self._accel_smooth[0], self._accel_smooth[1], self._accel_smooth[2]
+        out = self._accel_smooth
+        for i, curr in enumerate((raw_x, raw_y, raw_z)):
+            if abs(curr - out[i]) < ACCEL_SMOOTH_DELTA:
+                out[i] = out[i] * 0.95 + float(curr) * 0.05
+            else:
+                out[i] = float(curr)
+        return out[0], out[1], out[2]
 
     def _build_pad_data_packet(self, d: DeckInput, packet_num: int) -> bytes:
         # 80-byte payload after 20-byte header+msg_type -> 100 bytes total
@@ -301,12 +404,17 @@ class DsuServer:
         payload[23] = 128
 
         ts_us = time.monotonic_ns() // 1000
-        ax = (d.ax / ACCEL_LSB_PER_G) * ACCEL_SIGN[0]
-        ay = (d.az / ACCEL_LSB_PER_G) * ACCEL_SIGN[1]
-        az = (d.ay / ACCEL_LSB_PER_G) * ACCEL_SIGN[2]
-        pitch = (d.gx / GYRO_LSB_PER_DEG_S) * GYRO_SIGN[0]
-        yaw = (d.gz / GYRO_LSB_PER_DEG_S) * GYRO_SIGN[1]
-        roll = (d.gy / GYRO_LSB_PER_DEG_S) * GYRO_SIGN[2]
+        sax, say, saz = self._smooth_accel(d.ax, d.ay, d.az)
+        ax = (sax / ACCEL_LSB_PER_G) * ACCEL_SIGN[0]
+        ay = (saz / ACCEL_LSB_PER_G) * ACCEL_SIGN[1]
+        az = (say / ACCEL_LSB_PER_G) * ACCEL_SIGN[2]
+
+        gx = 0 if -GYRO_DEADZONE < d.gx < GYRO_DEADZONE else d.gx
+        gy = 0 if -GYRO_DEADZONE < d.gy < GYRO_DEADZONE else d.gy
+        gz = 0 if -GYRO_DEADZONE < d.gz < GYRO_DEADZONE else d.gz
+        pitch = (gx / GYRO_LSB_PER_DEG_S) * GYRO_SIGN[0]
+        yaw = (gz / GYRO_LSB_PER_DEG_S) * GYRO_SIGN[1]
+        roll = (gy / GYRO_LSB_PER_DEG_S) * GYRO_SIGN[2]
 
         # Payload offset 48: u64 timestamp_us; offset 56: 3f accel; offset 68: 3f gyro
         struct.pack_into("<Q", payload, 48, ts_us)
@@ -315,7 +423,7 @@ class DsuServer:
         return self._build_packet(MSG_PAD_DATA, bytes(payload))
 
     def update(self, state: DeckInput):
-        """Broadcast IMU sample to active DSU subscribers (throttled to <= 200 Hz)."""
+        """Broadcast IMU sample to active DSU subscribers (throttled to <= 250 Hz)."""
         sock = self._sock
         if sock is None:
             return
@@ -328,6 +436,7 @@ class DsuServer:
             expired = [addr for addr, exp in self._subscribers.items() if exp <= now]
             for addr in expired:
                 del self._subscribers[addr]
+                self._confirmed_peers.discard(addr)
             if not self._subscribers:
                 return
             targets = list(self._subscribers.keys())
