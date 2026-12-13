@@ -1518,9 +1518,9 @@ QUICKACCESS_JS = r"""
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V24__) return "already";
+  if (window.__XBOX_LINK_BP_V25__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V24__ = true;
+  window.__XBOX_LINK_BP_V25__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -2894,11 +2894,76 @@ BIGPICTURE_JS = r"""
     return { up, down, left, right };
   }
 
+  let gpSavedSideMenu = 0;
+  let gpSavedQaTab = undefined;
+
+  function getMenuStoreBP() {
+    try {
+      const op = window.opener;
+      const store = op && op.SteamUIStore;
+      const win = (store && typeof store.GetFocusedWindowInstance === "function" && store.GetFocusedWindowInstance())
+        || (store && store.ActiveWindowInstance)
+        || (store && store.WindowStore && store.WindowStore.GamepadUIMainWindowInstance)
+        || (op && op.MainWindowInstance);
+      return (win && win.MenuStore) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function readOpenSideMenuBP() {
+    try {
+      const ms = getMenuStoreBP();
+      if (!ms) return { menu: 0, tab: undefined };
+      let menu = 0;
+      if (typeof ms.GetOpenSideMenu === "function") menu = Number(ms.GetOpenSideMenu() || 0);
+      else if (typeof ms.m_eOpenSideMenu === "number") menu = ms.m_eOpenSideMenu;
+      else if (typeof ms.IsSideMenuVisible === "function") {
+        if (ms.IsSideMenuVisible(2)) menu = 2;
+        else if (ms.IsSideMenuVisible(1)) menu = 1;
+      }
+      let tab = undefined;
+      if (menu === 2) {
+        if (typeof ms.GetQuickAccessTab === "function") tab = ms.GetQuickAccessTab();
+        else if (typeof ms.m_QuickAccessTab === "number") tab = ms.m_QuickAccessTab;
+      }
+      return { menu, tab };
+    } catch (e) {
+      return { menu: 0, tab: undefined };
+    }
+  }
+
   function closeSideMenusBP() {
     try {
+      const ms = getMenuStoreBP();
+      if (ms && typeof ms.CloseSideMenus === "function") {
+        ms.CloseSideMenus();
+        return;
+      }
       const op = window.opener;
       if (op && op.SteamUIStore && typeof op.SteamUIStore.CloseSideMenus === "function") {
         op.SteamUIStore.CloseSideMenus();
+      }
+    } catch (e) {}
+  }
+
+  function restoreSideMenuBP(menu, tab) {
+    if (!menu) return;
+    try {
+      const ms = getMenuStoreBP();
+      if (!ms) return;
+      if (menu === 2) {
+        if (typeof ms.OpenQuickAccessMenu === "function") {
+          if (tab !== undefined) ms.OpenQuickAccessMenu(tab);
+          else ms.OpenQuickAccessMenu();
+        } else if (typeof ms.OpenSideMenu === "function") {
+          ms.OpenSideMenu(2);
+        }
+      } else if (menu === 1) {
+        if (typeof ms.OpenMainMenu === "function") ms.OpenMainMenu();
+        else if (typeof ms.OpenSideMenu === "function") ms.OpenSideMenu(1);
+      } else if (typeof ms.OpenSideMenu === "function") {
+        ms.OpenSideMenu(menu);
       }
     } catch (e) {}
   }
@@ -3373,7 +3438,14 @@ BIGPICTURE_JS = r"""
       gpOsd.classList.remove("visible");
     }
     if (showGamepad) {
-      if (!gpVisible) closeSideMenusBP();
+      if (!gpVisible) {
+        const openSide = readOpenSideMenuBP();
+        if (openSide.menu > 0) {
+          gpSavedSideMenu = openSide.menu;
+          gpSavedQaTab = openSide.tab;
+        }
+        closeSideMenusBP();
+      }
       gpOverlay.classList.add("visible");
       const ver = Number(st.gamepad_stream_ver || 0);
       const codec = st.gamepad_codec || "mjpeg";
@@ -3402,6 +3474,16 @@ BIGPICTURE_JS = r"""
         gpImg.src = "";
         gpImg.removeAttribute("src");
         gpOverlay.classList.remove("visible");
+      }
+      if (!on) {
+        gpSavedSideMenu = 0;
+        gpSavedQaTab = undefined;
+      } else if (!st.screen_off && !st.modal_open && gpSavedSideMenu > 0) {
+        const savedMenu = gpSavedSideMenu;
+        const savedTab = gpSavedQaTab;
+        gpSavedSideMenu = 0;
+        gpSavedQaTab = undefined;
+        restoreSideMenuBP(savedMenu, savedTab);
       }
     }
 
@@ -3507,10 +3589,10 @@ BIGPICTURE_JS = r"""
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V24__;
+    delete window.__XBOX_LINK_BP_V25__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v24";
+  return "installed_bp_v25";
 })()
 """
 
