@@ -38,6 +38,11 @@ LOG_FILE = os.path.join(CONFIG_DIR, "service.log")
 COVER_PATH = "/tmp/deck-controller-cover.img"
 COVER_META_PATH = "/tmp/deck-controller-cover.json"
 DROPIN_FILE = "/run/systemd/system/bluetooth.service.d/sd-controller.conf"
+SDGYRODSU_UNIT = "sdgyrodsu.service"
+SDGYRODSU_FLAG = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
+    "sd-controller-resume-sdgyrodsu",
+)
 MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 HTTP_PORT = 17892
 CEF_JSON_URL = "http://127.0.0.1:8080/json"
@@ -231,6 +236,8 @@ class XboxLinkManager:
         self.brightness_pct = -1
         self.brightness_ver = 0
         self._touch_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._resume_sdgyrodsu = False
+        self._resume_sdgyrodsu_if_needed()
 
     def _load_cached_cover(self):
         if not os.path.exists(COVER_PATH):
@@ -365,6 +372,53 @@ class XboxLinkManager:
                     pass
             self.inhibit_proc = None
 
+    def _pause_sdgyrodsu(self):
+        """Pause SteamDeckGyroDSU while sdcd owns the Deck HID controller to prevent 100% CPU busy-loop."""
+        try:
+            r = subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", SDGYRODSU_UNIT],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+            )
+            if r.returncode != 0:
+                return
+        except Exception:
+            return
+        self._resume_sdgyrodsu = True
+        try:
+            os.makedirs(os.path.dirname(SDGYRODSU_FLAG), exist_ok=True)
+            with open(SDGYRODSU_FLAG, "w", encoding="utf-8") as f:
+                f.write("1\n")
+        except OSError:
+            pass
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "stop", SDGYRODSU_UNIT],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+            log(f"Paused {SDGYRODSU_UNIT} while Controller mode is active.")
+        except Exception:
+            pass
+
+    def _resume_sdgyrodsu_if_needed(self):
+        """Restart SteamDeckGyroDSU after exiting Controller mode if it was active beforehand."""
+        need = self._resume_sdgyrodsu or os.path.exists(SDGYRODSU_FLAG)
+        if not need:
+            return
+        self._resume_sdgyrodsu = False
+        try:
+            if os.path.exists(SDGYRODSU_FLAG):
+                os.remove(SDGYRODSU_FLAG)
+        except OSError:
+            pass
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "start", SDGYRODSU_UNIT],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+            log(f"Resumed {SDGYRODSU_UNIT} after exiting Controller mode.")
+        except Exception:
+            pass
+
     def start(self, pair: bool = False, target_address: str | None = None):
         with self.lifecycle_lock:
             with self.lock:
@@ -388,6 +442,7 @@ class XboxLinkManager:
                 self.stream_view = "stream"
             self._notify()
             self._start_inhibit()
+            self._pause_sdgyrodsu()
             cmd = list(DAEMON_CMD) + ["--profile", "xbox_elite"]
             if not self.cfg.get("auto_screen_off", True):
                 cmd.append("--no-screen-off")
@@ -454,6 +509,7 @@ class XboxLinkManager:
                 except Exception:
                     pass
             self._stop_inhibit()
+            self._resume_sdgyrodsu_if_needed()
             with self.lock:
                 self.hosts = self._load_hosts()
             self._notify()
@@ -858,6 +914,7 @@ class XboxLinkManager:
                 self.stream_view = "stream"
         if cleared:
             self._stop_inhibit()
+            self._resume_sdgyrodsu_if_needed()
         self.backlight.restore()
         self._notify()
 
