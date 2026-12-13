@@ -50,9 +50,13 @@ ENCODER_CANDIDATES: list[tuple[str, bool, str, str, dict[str, str]]] = [
         False,
         "CPU libx264",
         "yuv420p",
-        {"preset": "ultrafast", "tune": "zerolatency", "profile": "baseline"},
+        {"preset": "ultrafast", "tune": "zerolatency", "profile": "baseline", "scenecut": "0"},
     ),
 ]
+
+# Max u16 GOP size (safe for Intel QuickSync mfxU16 GopPicSize; ~18 min at 60 FPS).
+# Keyframes are emitted on frame 0 and on demand via force_keyframe (no periodic IDR spikes).
+INFINITE_GOP_SIZE = 65535
 
 
 @dataclass(frozen=True)
@@ -331,7 +335,7 @@ def _open_fmp4_stream(
     stream.bit_rate = bitrate_bps
     stream.time_base = time_base
     stream.codec_context.time_base = time_base
-    stream.codec_context.gop_size = fps
+    stream.codec_context.gop_size = INFINITE_GOP_SIZE
     stream.codec_context.max_b_frames = 0
     stream.codec_context.flags |= _global_header_flag()
     if options:
@@ -587,7 +591,7 @@ class H264Fmp4Encoder:
         frame = av.VideoFrame.from_ndarray(bgr_image, format="bgr24").reformat(format=self.pix_fmt)
         frame.pts = pts
         frame.time_base = self.time_base
-        if force_keyframe or self._frame_count == 0 or (self._frame_count % self.fps == 0):
+        if force_keyframe or self._frame_count == 0:
             frame.pict_type = PictureType.I
         self._frame_count += 1
 

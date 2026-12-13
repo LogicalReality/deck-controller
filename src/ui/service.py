@@ -581,6 +581,31 @@ class XboxLinkManager:
         except OSError:
             return False
 
+    def request_gamepad_keyframe(self) -> bool:
+        with self.lock:
+            active = self.gamepad_active
+            stream_url = self.gamepad_stream_url
+        if not active or not stream_url:
+            return False
+        parsed = urllib.parse.urlparse(stream_url)
+        if parsed.scheme != "http" or not parsed.hostname:
+            return False
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=1.0)
+            conn.request("POST", "/keyframe")
+            resp = conn.getresponse()
+            resp.read()
+            return 200 <= resp.status < 300
+        except Exception:
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def forget_host(self, address: str):
         addr = (address or "").strip().upper()
         if not MAC_RE.match(addr):
@@ -1454,9 +1479,9 @@ QUICKACCESS_JS = r"""
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V21__) return "already";
+  if (window.__XBOX_LINK_BP_V23__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V21__ = true;
+  window.__XBOX_LINK_BP_V23__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -2314,7 +2339,15 @@ BIGPICTURE_JS = r"""
       let acc = new Uint8Array(65536);
       let accLen = 0;
       let gotKey = false;
+      let lastKfReqTs = 0;
       const reader = resp.body.getReader();
+
+      function requestOnDemandKf() {
+        const nowMs = performance.now();
+        if (nowMs - lastKfReqTs < 500) return;
+        lastKfReqTs = nowMs;
+        fetch(API + "/gamepad/keyframe", { method: "POST" }).catch(() => {});
+      }
 
       function ensureCap(needed) {
         if (needed <= acc.byteLength) return;
@@ -2365,10 +2398,14 @@ BIGPICTURE_JS = r"""
               window.__xlGpStats.queue = decoder.decodeQueueSize;
               if (decoder.decodeQueueSize > 6 && !isKey) {
                 gotKey = false;
+                requestOnDemandKf();
                 continue;
               }
               if (!gotKey) {
-                if (!isKey) continue;
+                if (!isKey) {
+                  requestOnDemandKf();
+                  continue;
+                }
                 gotKey = true;
               }
               try {
@@ -2379,6 +2416,7 @@ BIGPICTURE_JS = r"""
                 }));
               } catch (e) {
                 gotKey = false;
+                requestOnDemandKf();
                 if (decodedFrames === 0) {
                   try { reader.cancel(); } catch (e2) {}
                   fallbackToMse();
@@ -3422,10 +3460,10 @@ BIGPICTURE_JS = r"""
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V21__;
+    delete window.__XBOX_LINK_BP_V23__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v21";
+  return "installed_bp_v23";
 })()
 """
 
@@ -3740,6 +3778,9 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                     self._reply(200, b"ok")
                 except Exception:
                     self._reply(400)
+            elif path == "/gamepad/keyframe":
+                threading.Thread(target=mgr.request_gamepad_keyframe, daemon=True).start()
+                self._reply(200, b"ok")
             elif path == "/start":
                 threading.Thread(target=mgr.start, kwargs={"pair": False}, daemon=True).start()
                 self._reply(200, b"starting")

@@ -624,7 +624,7 @@ def start_mjpeg_server(
 
         def _send_cors(self):
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header(
                 "Access-Control-Expose-Headers",
@@ -633,6 +633,31 @@ def start_mjpeg_server(
 
         def do_OPTIONS(self):
             self.send_response(204)
+            self._send_cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0]
+            try:
+                clen = int(self.headers.get("Content-Length", "0"))
+                if 0 < clen <= 4096:
+                    self.rfile.read(clen)
+            except Exception:
+                pass
+            if path == "/keyframe":
+                if h264_store is not None:
+                    h264_store.request_keyframe()
+                body = b"ok"
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
             self._send_cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
