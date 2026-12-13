@@ -79,10 +79,12 @@ def main() -> int:
     except OSError:
         pass
     power.enable_power_save()
+    daemon = Daemon(ALLOWED_SETTINGS_DIR, options)
     try:
-        Daemon(ALLOWED_SETTINGS_DIR, options).run()
+        daemon.run()
     finally:
         power.restore_power_save()
+        daemon.release_sleep_inhibit()
     return 0
 
 

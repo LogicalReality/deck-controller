@@ -341,8 +341,10 @@ class XboxLinkManager:
         if self.inhibit_proc and self.inhibit_proc.poll() is None:
             return
         try:
+            # Block idle auto-sleep only; sdcd holds a logind sleep delay lock so manual
+            # Power/Sleep cleanly exits controller mode instead of hanging Steam's sleep animation.
             self.inhibit_proc = subprocess.Popen(
-                ["systemd-inhibit", "--what=idle:sleep", "--who=Deck controller",
+                ["systemd-inhibit", "--what=idle", "--who=Deck controller",
                  "--why=Steam Deck Bluetooth Xbox controller", "sleep", "infinity"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -773,7 +775,7 @@ class XboxLinkManager:
                 self._notify()
             elif kind == "stopping":
                 reason = ev.get("reason", "")
-                if reason == "stopped from the Deck":
+                if reason in ("stopped from the Deck", "system sleep"):
                     with self.lock:
                         if self.proc is proc:
                             self._cancel_dim_timer()
@@ -790,7 +792,7 @@ class XboxLinkManager:
                     return
             elif kind == "stopped":
                 reason = ev.get("reason", "")
-                if reason == "stopped from the Deck":
+                if reason in ("stopped from the Deck", "system sleep"):
                     with self.lock:
                         if self.proc is proc:
                             self._cancel_dim_timer()
@@ -812,13 +814,17 @@ class XboxLinkManager:
                     self.backlight.restore()
                     self._notify()
         proc.wait()
+        cleared = False
         with self.lock:
             if self.proc is proc:
                 self.proc = None
+                cleared = True
                 if self.enabled and self.state != "error":
                     self.enabled = False
                     self.state = "off"
                 self.screen_off = False
+        if cleared:
+            self._stop_inhibit()
         self.backlight.restore()
         self._notify()
 

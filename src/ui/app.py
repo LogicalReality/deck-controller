@@ -137,7 +137,7 @@ class DaemonController:
             self.inhibit_proc = subprocess.Popen(
                 [
                     "systemd-inhibit",
-                    "--what=idle:sleep",
+                    "--what=idle",
                     "--who=Deck controller",
                     "--why=Steam Deck Bluetooth Xbox controller",
                     "sleep",
@@ -916,7 +916,7 @@ class XboxLinkApp(Gtk.Application):
                 self.error_msg = ev.get("message", "Error")
             elif kind == "stopped":
                 reason = ev.get("reason", "")
-                if reason == "stopped from the Deck":
+                if reason in ("stopped from the Deck", "system sleep"):
                     self.shutdown()
                     return
                 if reason.startswith("error"):
