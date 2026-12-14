@@ -10,12 +10,14 @@ Runs quietly as a systemd --user service on SteamOS:
      directly into Steam's native CEF UI — no Decky Loader, no launching a 'game'!
 """
 import base64
+from collections import deque
 import glob
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -45,6 +47,10 @@ SDGYRODSU_FLAG = os.path.join(
 )
 MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 HTTP_PORT = 17892
+GAMEPAD_AUDIO_PORT = 17895
+GAMEPAD_AUDIO_MAGIC = b"DCAU"
+GAMEPAD_AUDIO_HDR_FMT = "<4sIHBB"
+GAMEPAD_AUDIO_HDR_SIZE = struct.calcsize(GAMEPAD_AUDIO_HDR_FMT)
 CEF_JSON_URL = "http://127.0.0.1:8080/json"
 
 WPCTL_GUARD_SECONDS = 45
@@ -201,6 +207,254 @@ class BacklightManager:
         self.dimmed = False
 
 
+class GamepadAudioReceiver:
+    """Low-latency UDP PCM audio receiver that plays Wii U GamePad audio via PipeWire (pw-cat/pacat).
+
+    Wire format: <4sIHBB (12 bytes: 'DCAU', seq u32, rate u16, channels u8, flags u8=0) + raw s16le PCM.
+    Uses a tiny bounded queue (~50 ms max) so latency never drifts on Wi-Fi hiccups, and only holds
+    an active PipeWire stream while packets are arriving.
+    """
+
+    def __init__(self, port: int = GAMEPAD_AUDIO_PORT, player_cmd_factory=None):
+        self.port = int(port)
+        self._player_cmd_factory = player_cmd_factory or self._find_player_cmd
+        self._ctrl_lock = threading.Lock()
+        self._q_cond = threading.Condition()
+        self._queue: deque[tuple[int, int, bytes]] = deque(maxlen=8)
+        self._stop_ev = threading.Event()
+        self._sock: socket.socket | None = None
+        self._proc: subprocess.Popen | None = None
+        self._recv_thread: threading.Thread | None = None
+        self._play_thread: threading.Thread | None = None
+        self._allowed_host = ""
+        self._rate = 48000
+        self._channels = 2
+        self._warned_no_player = False
+
+    @property
+    def running(self) -> bool:
+        return self._sock is not None and not self._stop_ev.is_set()
+
+    @staticmethod
+    def _find_player_cmd(rate: int, channels: int) -> list[str] | None:
+        pw_cat = shutil.which("pw-cat")
+        if pw_cat:
+            return [
+                pw_cat,
+                "--playback",
+                "--raw",
+                "--rate", str(rate),
+                "--channels", str(channels),
+                "--format", "s16",
+                "--latency", "20ms",
+                "--media-type", "Audio",
+                "--media-category", "Playback",
+                "--media-role", "Game",
+                "-",
+            ]
+        pacat = shutil.which("pacat")
+        if pacat:
+            return [
+                pacat,
+                "--playback",
+                "--raw",
+                f"--rate={rate}",
+                f"--channels={channels}",
+                "--format=s16le",
+                "--latency-msec=20",
+                "--client-name=Deck Controller GamePad",
+            ]
+        return None
+
+    def start(self, allowed_host: str = "", rate: int = 48000, channels: int = 2) -> bool:
+        norm_host = (allowed_host or "").strip()
+        norm_rate = max(8000, min(48000, int(rate or 48000)))
+        norm_ch = 1 if int(channels or 2) == 1 else 2
+        with self._ctrl_lock:
+            if (
+                self._sock is not None
+                and not self._stop_ev.is_set()
+                and self._allowed_host == norm_host
+                and self._rate == norm_rate
+                and self._channels == norm_ch
+            ):
+                return True
+        if self.running:
+            self.stop()
+
+        with self._ctrl_lock:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            except OSError:
+                pass
+            try:
+                sock.bind(("0.0.0.0", self.port))
+            except OSError as exc:
+                log(f"GamePad audio receiver failed to bind UDP :{self.port}: {exc}")
+                sock.close()
+                return False
+            sock.settimeout(0.3)
+            self._sock = sock
+            self._allowed_host = norm_host
+            self._rate = norm_rate
+            self._channels = norm_ch
+            self._warned_no_player = False
+            self._stop_ev.clear()
+            with self._q_cond:
+                self._queue.clear()
+            self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True, name="gp-audio-rx")
+            self._play_thread = threading.Thread(target=self._play_loop, daemon=True, name="gp-audio-play")
+            self._recv_thread.start()
+            self._play_thread.start()
+            log(
+                f"GamePad audio receiver listening on UDP :{self.port} "
+                f"({norm_rate} Hz, {norm_ch}ch, host={norm_host or 'any'})"
+            )
+            return True
+
+    def _close_player(self):
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.2)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def stop(self):
+        with self._ctrl_lock:
+            self._stop_ev.set()
+            sock = self._sock
+            self._sock = None
+            rt = self._recv_thread
+            pt = self._play_thread
+            self._recv_thread = None
+            self._play_thread = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        with self._q_cond:
+            self._queue.clear()
+            self._q_cond.notify_all()
+        cur = threading.current_thread()
+        if rt is not None and rt.is_alive() and rt is not cur:
+            rt.join(timeout=1.0)
+        if pt is not None and pt.is_alive() and pt is not cur:
+            pt.join(timeout=1.5)
+        self._close_player()
+
+    def _recv_loop(self):
+        last_seq: int | None = None
+        while not self._stop_ev.is_set():
+            sock = self._sock
+            if sock is None:
+                return
+            try:
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if self._allowed_host and addr[0] != self._allowed_host:
+                continue
+            if len(data) <= GAMEPAD_AUDIO_HDR_SIZE:
+                continue
+            magic, seq, rate, channels, flags = struct.unpack_from(GAMEPAD_AUDIO_HDR_FMT, data, 0)
+            if magic != GAMEPAD_AUDIO_MAGIC or flags != 0:
+                continue
+            if rate < 8000 or rate > 48000 or channels not in (1, 2):
+                continue
+            pcm = data[GAMEPAD_AUDIO_HDR_SIZE:]
+            frame_bytes = channels * 2
+            if not pcm or (len(pcm) % frame_bytes) != 0:
+                continue
+            if last_seq is not None:
+                delta = (seq - last_seq) & 0xFFFFFFFF
+                if delta == 0 or delta > 0x80000000:
+                    # Out-of-order / duplicate packet (unless sender restarted from seq 0)
+                    if last_seq - seq < 2000:
+                        continue
+            last_seq = seq
+            with self._q_cond:
+                self._queue.append((rate, channels, pcm))
+                self._q_cond.notify()
+
+    def _spawn_player(self, rate: int, channels: int) -> subprocess.Popen | None:
+        cmd = self._player_cmd_factory(rate, channels)
+        if not cmd:
+            if not self._warned_no_player:
+                self._warned_no_player = True
+                log("GamePad audio disabled: neither pw-cat nor pacat found on PATH.")
+            return None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            log(f"GamePad audio playback started ({os.path.basename(cmd[0])}, {rate} Hz, {channels}ch)")
+            return proc
+        except OSError as exc:
+            log(f"GamePad audio player failed to start ({cmd[0]}): {exc}")
+            return None
+
+    def _play_loop(self):
+        cur_fmt: tuple[int, int] | None = None
+        last_pkt_at = 0.0
+        while not self._stop_ev.is_set():
+            item = None
+            with self._q_cond:
+                if not self._queue:
+                    self._q_cond.wait(timeout=0.5)
+                if self._queue:
+                    item = self._queue.popleft()
+            if self._stop_ev.is_set():
+                break
+            if item is None:
+                if self._proc is not None and last_pkt_at > 0.0 and (time.monotonic() - last_pkt_at) > 5.0:
+                    self._close_player()
+                    cur_fmt = None
+                continue
+
+            rate, channels, pcm = item
+            last_pkt_at = time.monotonic()
+            fmt = (rate, channels)
+            if self._proc is None or self._proc.poll() is not None or cur_fmt != fmt:
+                self._close_player()
+                self._proc = self._spawn_player(rate, channels)
+                cur_fmt = fmt if self._proc is not None else None
+            proc = self._proc
+            if proc is None or proc.stdin is None:
+                continue
+            try:
+                proc.stdin.write(pcm)
+            except (BrokenPipeError, OSError):
+                self._close_player()
+                cur_fmt = None
+        self._close_player()
+
+
 class XboxLinkManager:
     def __init__(self):
         self.lock = threading.Lock()
@@ -230,6 +484,10 @@ class XboxLinkManager:
         self.gamepad_stream_url = ""
         self.gamepad_touch_host = ""
         self.gamepad_touch_port = 17894
+        self.gamepad_audio_requested = False
+        self.gamepad_audio_rate = 48000
+        self.gamepad_audio_channels = 2
+        self.audio_rx = GamepadAudioReceiver()
         self.gamepad_stream_ver = 0
         self.gamepad_touch_seq = 0
         self.gamepad_last_seen = 0.0
@@ -310,6 +568,8 @@ class XboxLinkManager:
                 "game_accent": self.game_accent,
                 "gamepad_active": self.gamepad_active,
                 "gamepad_codec": self.gamepad_codec,
+                "gamepad_audio": self.audio_rx.running,
+                "gamepad_audio_port": GAMEPAD_AUDIO_PORT,
                 "gamepad_stream_ver": self.gamepad_stream_ver,
                 "brightness_pct": self.brightness_pct,
                 "brightness_ver": self.brightness_ver,
@@ -479,6 +739,7 @@ class XboxLinkManager:
                 self.screen_off = False
                 self.stream_view = "stream"
                 self.error = ""
+            self.audio_rx.stop()
             self.backlight.restore()
             self._notify()
             need_restore = True
@@ -573,19 +834,55 @@ class XboxLinkManager:
                 self.backlight.dim(full_off=not bool(val))
         self._notify()
 
-    def set_gamepad_stream(self, stream_url: str, touch_host: str, touch_port: int = 17894, codec: str = "mjpeg"):
+    def _sync_audio_rx(self):
+        with self.lock:
+            want = (
+                self.enabled
+                and self.state == "connected"
+                and self.gamepad_active
+                and self.gamepad_audio_requested
+            )
+            host = self.gamepad_touch_host
+            rate = self.gamepad_audio_rate
+            channels = self.gamepad_audio_channels
+        if want:
+            self.audio_rx.start(allowed_host=host, rate=rate, channels=channels)
+        else:
+            self.audio_rx.stop()
+
+    def set_gamepad_stream(
+        self,
+        stream_url: str,
+        touch_host: str,
+        touch_port: int = 17894,
+        codec: str = "mjpeg",
+        audio: bool = False,
+        audio_rate: int = 48000,
+        audio_channels: int = 2,
+    ):
         changed = False
         norm_codec = "h264" if str(codec).strip().lower() == "h264" else "mjpeg"
+        norm_audio = bool(audio)
+        norm_rate = max(8000, min(48000, int(audio_rate or 48000)))
+        norm_ch = 1 if int(audio_channels or 2) == 1 else 2
         with self.lock:
             self.gamepad_last_seen = time.monotonic()
             was_active = self.gamepad_active
             url_changed = stream_url != self.gamepad_stream_url
             codec_changed = norm_codec != self.gamepad_codec
+            audio_changed = (
+                norm_audio != self.gamepad_audio_requested
+                or norm_rate != self.gamepad_audio_rate
+                or norm_ch != self.gamepad_audio_channels
+            )
             self.gamepad_active = True
             self.gamepad_codec = norm_codec
             self.gamepad_stream_url = stream_url
             self.gamepad_touch_host = touch_host
             self.gamepad_touch_port = int(touch_port)
+            self.gamepad_audio_requested = norm_audio
+            self.gamepad_audio_rate = norm_rate
+            self.gamepad_audio_channels = norm_ch
             if not was_active or url_changed or codec_changed:
                 changed = True
                 self.gamepad_stream_ver += 1
@@ -598,26 +895,30 @@ class XboxLinkManager:
                         self._apply_screen_off(True)
                     else:
                         self._send_locked({"cmd": "screen", "view": "stream"})
-        if changed:
+        self._sync_audio_rx()
+        if changed or audio_changed:
             self._notify()
-            log(f"GamePad stream active ({norm_codec}): {stream_url} (touch -> {touch_host}:{touch_port})")
+            audio_info = f", audio=UDP:{GAMEPAD_AUDIO_PORT} {norm_rate}Hz/{norm_ch}ch" if norm_audio else ""
+            log(f"GamePad stream active ({norm_codec}): {stream_url} (touch -> {touch_host}:{touch_port}{audio_info})")
 
     def clear_gamepad_stream(self):
         changed = False
         with self.lock:
-            if self.gamepad_active or self.gamepad_stream_url:
+            if self.gamepad_active or self.gamepad_stream_url or self.gamepad_audio_requested:
                 changed = True
                 self.gamepad_active = False
                 self.stream_view = "stream"
                 self.gamepad_codec = "mjpeg"
                 self.gamepad_stream_url = ""
                 self.gamepad_touch_host = ""
+                self.gamepad_audio_requested = False
                 self.gamepad_last_seen = 0.0
                 if self.enabled:
                     self._send_locked({"cmd": "streaming", "active": False})
                 if self.state == "connected" and self.screen_off:
                     full_off = not bool(self.cfg.get("aod_battery", True))
                     self.backlight.dim(full_off=full_off)
+        self.audio_rx.stop()
         if changed:
             self._notify()
             log("GamePad stream cleared.")
@@ -830,6 +1131,7 @@ class XboxLinkManager:
                         self.stream_view = "stream"
                         if self.screen_off:
                             self._apply_screen_off(False)
+                self._sync_audio_rx()
                 self._notify()
             elif kind == "brightness":
                 try:
@@ -866,7 +1168,9 @@ class XboxLinkManager:
                                 self.gamepad_codec = "mjpeg"
                                 self.gamepad_stream_url = ""
                                 self.gamepad_touch_host = ""
+                                self.gamepad_audio_requested = False
                                 self.gamepad_last_seen = 0.0
+                    self.audio_rx.stop()
                     self.backlight.restore()
                     self._notify()
                     threading.Thread(target=self.stop, daemon=True).start()
@@ -4021,12 +4325,23 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                     stream_url = str(d.get("stream_url", "")).strip()
                     touch_port = int(d.get("touch_port", 17894))
                     codec = str(d.get("codec", "mjpeg")).strip().lower()
+                    audio = bool(d.get("audio", False))
+                    audio_rate = int(d.get("audio_rate", 48000))
+                    audio_channels = int(d.get("audio_channels", 2))
                     parsed = urllib.parse.urlparse(stream_url)
                     if parsed.scheme != "http" or not parsed.netloc:
                         self._reply(400)
                         return
                     touch_host = parsed.hostname or self.client_address[0]
-                    mgr.set_gamepad_stream(stream_url, touch_host, touch_port, codec=codec)
+                    mgr.set_gamepad_stream(
+                        stream_url,
+                        touch_host,
+                        touch_port,
+                        codec=codec,
+                        audio=audio,
+                        audio_rate=audio_rate,
+                        audio_channels=audio_channels,
+                    )
                     self._reply(200, b"ok")
                 except Exception:
                     self._reply(400)

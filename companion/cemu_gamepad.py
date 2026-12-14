@@ -27,6 +27,14 @@ _COMPANION_DIR = os.path.dirname(os.path.abspath(__file__))
 if _COMPANION_DIR not in sys.path:
     sys.path.insert(0, _COMPANION_DIR)
 
+from audio_streamer import (
+    DEFAULT_AUDIO_PORT,
+    DEFAULT_SAMPLE_RATE,
+    GamePadAudioStreamer,
+    find_audio_device,
+    list_input_devices,
+    sounddevice_available,
+)
 from backends import GamePadBackend, WindowTarget, create_backend
 from video_encoder import H264ProbeResult, probe_h264_encoder
 
@@ -1026,11 +1034,32 @@ class TouchUdpListener:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Stream Cemu's Wii U GamePad window to Steam Deck with touch & DSU gyro."
+        description="Stream Cemu's Wii U GamePad window to Steam Deck with touch, audio & DSU gyro."
     )
     parser.add_argument("--deck-ip", default=None, help="Steam Deck IPv4 address (auto-detected if omitted)")
     parser.add_argument("--port", type=int, default=DEFAULT_STREAM_PORT, help="Local stream HTTP port (default: 17893)")
     parser.add_argument("--touch-port", type=int, default=DEFAULT_TOUCH_PORT, help="Local touch UDP port (default: 17894)")
+    parser.add_argument(
+        "--audio-port",
+        type=int,
+        default=DEFAULT_AUDIO_PORT,
+        help="Steam Deck UDP audio receiver port (default: 17895)",
+    )
+    parser.add_argument(
+        "--audio-device",
+        default=None,
+        help="Input audio device name substring or index (default: auto-detect VB-Cable CABLE Output)",
+    )
+    parser.add_argument(
+        "--no-audio",
+        action="store_true",
+        help="Disable Wii U GamePad audio streaming to the Steam Deck",
+    )
+    parser.add_argument(
+        "--list-audio-devices",
+        action="store_true",
+        help="List available audio input devices and exit",
+    )
     parser.add_argument(
         "--codec",
         choices=["auto", "h264", "mjpeg"],
@@ -1080,6 +1109,25 @@ def resolve_codec(args: argparse.Namespace) -> tuple[str, str | None]:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+
+    if args.list_audio_devices:
+        if not sounddevice_available():
+            print("[!] sounddevice is not installed. Run: pip install -r companion/requirements-windows.txt")
+            return 1
+        devs = list_input_devices()
+        if not devs:
+            print("[*] No audio input devices found.")
+            return 0
+        print("Available audio input devices:")
+        for dev in devs:
+            print(f"  [{dev.index:2d}] {dev.name}  ({dev.hostapi}, {dev.channels}ch, {dev.default_samplerate} Hz)")
+        auto = find_audio_device(None)
+        if auto:
+            print(f"\nAuto-detected virtual cable: [{auto.index}] {auto.name} ({auto.hostapi})")
+        else:
+            print("\nNo VB-Cable virtual input detected (expected 'CABLE Output (VB-Audio Virtual Cable)').")
+        return 0
+
     try:
         selected_codec, encoder_name = resolve_codec(args)
     except KeyboardInterrupt:
@@ -1091,6 +1139,28 @@ def main(argv: list[str] | None = None) -> int:
     local_ip = get_local_ip_for_target(deck_ip)
     stream_path = "/stream.mp4" if selected_codec == "h264" else "/stream.mjpg"
     stream_url = f"http://{local_ip}:{args.port}{stream_path}"
+
+    audio_streamer: GamePadAudioStreamer | None = None
+    audio_status = "disabled (--no-audio)"
+    if not args.no_audio:
+        if not sounddevice_available():
+            audio_status = "unavailable (install sounddevice via requirements-windows.txt)"
+        else:
+            audio_dev = find_audio_device(args.audio_device)
+            if audio_dev is not None:
+                audio_streamer = GamePadAudioStreamer(
+                    deck_ip=deck_ip,
+                    device=audio_dev,
+                    audio_port=args.audio_port,
+                    sample_rate=DEFAULT_SAMPLE_RATE,
+                )
+                audio_status = (
+                    f"{audio_dev.name} ({audio_dev.hostapi}) -> {deck_ip}:{args.audio_port}/UDP"
+                )
+            elif args.audio_device:
+                audio_status = f"not found ('{args.audio_device}'); run --list-audio-devices"
+            else:
+                audio_status = "off (VB-Cable not detected; set Cemu -> Audio -> GamePad -> CABLE Input)"
 
     profile_str = (
         f"{args.width}x{args.height} @ {args.fps} FPS (H.264 {args.bitrate} kbps, {encoder_name or 'auto'})"
@@ -1108,6 +1178,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"  Local Stream    : {stream_url}")
     print(f"  Stream Profile  : {profile_str}")
+    print(f"  GamePad Audio   : {audio_status}")
     print(f"  Touch UDP Port  : {args.touch_port}/UDP")
     print(f"  Touch Mode      : {'fallback cursor' if args.fallback_cursor else 'background PostMessageW'}")
     print("=" * 68)
@@ -1129,10 +1200,13 @@ def main(argv: list[str] | None = None) -> int:
         with target_lock:
             active_target[0] = t
 
-    start_payload = {
+    start_payload: dict = {
         "stream_url": stream_url,
         "touch_port": args.touch_port,
         "codec": selected_codec,
+        "audio": False,
+        "audio_rate": DEFAULT_SAMPLE_RATE,
+        "audio_channels": 2,
     }
 
     def notify_deck_start() -> None:
@@ -1144,6 +1218,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def notify_deck_stop(timeout: float = 1.5, force: bool = False) -> None:
         set_target(None)
+        if audio_streamer is not None:
+            audio_streamer.stop()
         with deck_notify_lock:
             if deck_notified_active[0] or force:
                 deck_notified_active[0] = False
@@ -1209,6 +1285,19 @@ def main(argv: list[str] | None = None) -> int:
 
             waiting_logged = False
             print(f"[OK] Capturing window: '{target.title}' (hwnd={target.handle})")
+            audio_ok = False
+            if audio_streamer is not None:
+                audio_ok = audio_streamer.start()
+                if audio_ok:
+                    print(
+                        f"[OK] Streaming GamePad audio: '{audio_streamer.device.name}' "
+                        f"({audio_streamer.sample_rate} Hz, {audio_streamer.channels}ch -> {deck_ip}:{args.audio_port}/UDP)"
+                    )
+            with deck_notify_lock:
+                start_payload["audio"] = audio_ok
+                if audio_ok and audio_streamer is not None:
+                    start_payload["audio_rate"] = audio_streamer.sample_rate
+                    start_payload["audio_channels"] = audio_streamer.channels
             set_target(target)
             notify_deck_start()
 

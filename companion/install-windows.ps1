@@ -77,7 +77,7 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
     Write-Host "[OK] Using existing virtual environment: $VenvDir" -ForegroundColor Green
 }
 
-Write-Host "[*] Installing Windows dependencies (windows-capture, opencv-python-headless, numpy, av)..." -ForegroundColor Cyan
+Write-Host "[*] Installing Windows dependencies (windows-capture, opencv-python-headless, numpy, av, sounddevice)..." -ForegroundColor Cyan
 & $VenvPython -m pip install --upgrade pip --quiet
 & $VenvPython -m pip install -r $ReqFile
 if ($LASTEXITCODE -ne 0) {
