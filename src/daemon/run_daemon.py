@@ -9,7 +9,7 @@ import sys
 
 APP_ROOT = "/var/lib/deck-controller"
 ALLOWED_SETTINGS_DIR = "/home/deck/.config/deck-controller"
-ALLOWED_PROFILES = {"xbox_elite", "dualsense_edge", "dualsense", "switch_pro", "steam"}
+ALLOWED_PROFILES = {"xbox_elite", "dualsense_edge", "dualsense", "switch_pro", "steam_controller"}
 MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 
 if APP_ROOT not in sys.path:
@@ -18,13 +18,17 @@ if APP_ROOT not in sys.path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="deck-controller-daemon")
-    parser.add_argument("--profile", default="xbox_elite", choices=sorted(ALLOWED_PROFILES))
+    parser.add_argument("--profile", default="xbox_elite", choices=sorted(ALLOWED_PROFILES | {"steam"}))
     parser.add_argument("--restore", action="store_true")
     parser.add_argument("--forget", default="", metavar="MAC")
     parser.add_argument("--screen-off", action="store_true", default=True)
     parser.add_argument("--no-screen-off", dest="screen_off", action="store_false")
+    parser.add_argument("--xbox-mouse", action="store_true", default=True)
+    parser.add_argument("--no-xbox-mouse", dest="xbox_mouse", action="store_false")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
+    if args.profile == "steam":
+        args.profile = "steam_controller"
 
     level = logging.DEBUG if (args.debug or os.path.exists("/run/sdcd-debug")) else logging.INFO
     logging.basicConfig(stream=sys.stderr, level=level, format="%(asctime)s %(name)s: %(message)s")
@@ -67,6 +71,7 @@ def main() -> int:
         "profile": args.profile,
         "connection": "bluetooth",
         "screen_off": args.screen_off,
+        "xbox_mouse": args.xbox_mouse,
         "pad_haptics": True,
         "qam_to_host": False,
         "keep_awake": True,

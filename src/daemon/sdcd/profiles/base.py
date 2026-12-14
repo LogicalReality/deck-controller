@@ -56,6 +56,8 @@ class Profile:
     # Whether the emulated controller protocol natively transmits IMU gyro/accel data
     # to the host (when True, the daemon skips the Wi-Fi Cemuhook DSU server).
     native_gyro: bool = False
+    # Whether this profile/preset should start the Wi-Fi Cemuhook DSU motion server.
+    use_dsu: bool = False
 
     def new_encoder(self) -> Encoder:
         raise NotImplementedError

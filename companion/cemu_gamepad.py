@@ -36,6 +36,7 @@ from audio_streamer import (
     sounddevice_available,
 )
 from backends import GamePadBackend, WindowTarget, create_backend
+from deck_sync import sync_deck_and_check_bt
 from video_encoder import H264ProbeResult, probe_h264_encoder
 
 DECK_HTTP_PORT = 17892
@@ -1077,6 +1078,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Use SetCursorPos + mouse_event instead of background PostMessageW touch injection",
     )
+    parser.add_argument(
+        "--no-auto-connect",
+        action="store_true",
+        help="Do not automatically ask the Steam Deck to connect to this PC on startup",
+    )
+    parser.add_argument(
+        "--no-bt-check",
+        action="store_true",
+        help="Skip Windows Bluetooth HID health diagnostics on startup",
+    )
     return parser.parse_args(argv)
 
 
@@ -1136,6 +1147,16 @@ def main(argv: list[str] | None = None) -> int:
 
     backend = create_backend(fallback_cursor=args.fallback_cursor)
     deck_ip = discover_steam_deck(args.deck_ip)
+    sync_res = sync_deck_and_check_bt(
+        deck_ip=deck_ip,
+        companion_dir=_COMPANION_DIR,
+        auto_connect=not args.no_auto_connect,
+        check_bt=not args.no_bt_check,
+        interactive=sys.stdin.isatty(),
+    )
+    if sync_res.abort_requested:
+        return 0
+
     local_ip = get_local_ip_for_target(deck_ip)
     stream_path = "/stream.mp4" if selected_codec == "h264" else "/stream.mjpg"
     stream_url = f"http://{local_ip}:{args.port}{stream_path}"
@@ -1172,7 +1193,16 @@ def main(argv: list[str] | None = None) -> int:
     print("  Deck Controller - Cemu Wii U GamePad Companion")
     print("=" * 68)
     print(f"  Steam Deck IPv4 : {deck_ip}")
-    print(f"  Cemu DSU Server : {deck_ip}:{DSU_PORT}  (Cemu -> Options -> Input / DSU)")
+    if sync_res.state is not None:
+        print(f"  Controller Mode : {sync_res.preset_name}")
+    if sync_res.native_gyro:
+        print("  Motion / Gyro   : Gyro + acelerometro nativo Bluetooth activo (sin DSU)")
+    elif sync_res.use_dsu:
+        print(f"  Cemu DSU Server : {deck_ip}:{DSU_PORT}  (Cemu -> Options -> Input / DSU)")
+    else:
+        print("  Motion / Gyro   : Desactivado (modo Xbox Solo mando sin DSU)")
+    if sync_res.bt_health is not None:
+        print(f"  Windows BT HID  : {sync_res.bt_health.summary}")
     if selected_codec == "h264":
         print(f"  Local Stream    : http://{local_ip}:{args.port}/stream.h264 (WebCodecs) | /stream.mp4 (fallback)")
     else:

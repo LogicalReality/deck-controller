@@ -9,6 +9,8 @@ reports. Face buttons follow the Switch positions: Deck A (bottom) is Switch B,
 unless the "switch_deck_layout" option keeps the Deck's labels (Deck A is Switch A).
 """
 import struct
+import threading
+import time
 from collections import deque
 from dataclasses import replace
 
@@ -41,16 +43,39 @@ DESCRIPTOR = bytes([
 
 # Sticks are 12 bit.
 STICK_CENTER, STICK_RANGE = 0x800, 0x700
-# IMU calibration of real controllers, for hosts that read it (no IMU data is sent).
+# IMU calibration of real Switch Pro controllers (LSM6DS3 ±8g / ±2000 dps):
+#   Accel: 1g = ACCEL_SENS / 4 = 4096 LSB (Deck is 16384 LSB/g -> exact // 4)
+#   Gyro:  1 deg/s = GYRO_SENS / 936 = 14.28526 LSB (Deck is 16.384 LSB/(deg/s))
 ACCEL_SENS, GYRO_SENS = 16384, 13371
+GYRO_SCALE = (GYRO_SENS / 936.0) / 16.384
+IMU_SAMPLE_INTERVAL = 0.0045  # ~5 ms spacing for 3 IMU samples per 15 ms 0x30 report
 # Stick deadzone/range parameters, as in real controllers' flash.
 STICK_PARAMS = bytes.fromhex("0f30619630f3d41454411554c7799c333663")
 COLOURS = bytes([0x32, 0x32, 0x32, 0xFF, 0xFF, 0xFF, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32])  # body, buttons, grips
 
 # Subcommands (output report 0x01, byte 10)
 SUB_DEVICE_INFO, SUB_INPUT_MODE, SUB_TRIGGER_ELAPSED = 0x02, 0x03, 0x04
-SUB_HCI_STATE, SUB_SPI_READ = 0x06, 0x10
+SUB_HCI_STATE, SUB_SPI_READ, SUB_ENABLE_IMU = 0x06, 0x10, 0x40
 HCI_DISCONNECT = 0x00  # SUB_HCI_STATE argument: disconnect, sent by a Switch going to sleep
+
+
+def _clamp16(v: int) -> int:
+    return -32768 if v < -32768 else 32767 if v > 32767 else v
+
+
+def _pack_imu_sample(d: DeckInput) -> bytes:
+    """Encode one 12-byte Switch Pro 6-axis IMU sample (accel XYZ + gyro XYZ).
+
+    Coordinate transform from Steam Deck (+X right, +Y forward, +Z up) to
+    Nintendo Switch Pro (+X forward, +Y left, +Z up) — a right-handed +90° Z rotation.
+    """
+    ax = _clamp16(d.ay // 4)
+    ay = _clamp16(-d.ax // 4)
+    az = _clamp16(d.az // 4)
+    gx = _clamp16(round(d.gy * GYRO_SCALE))
+    gy = _clamp16(round(-d.gx * GYRO_SCALE))
+    gz = _clamp16(round(d.gz * GYRO_SCALE))
+    return struct.pack("<6h", ax, ay, az, gx, gy, gz)
 
 
 def _pack12(a: int, b: int) -> bytes:
@@ -69,7 +94,7 @@ def _spi_flash() -> bytes:
     f[0x603D:0x6046] = _pack12(r, r) + _pack12(c, c) + _pack12(r, r)
     f[0x6046:0x604F] = _pack12(c, c) + _pack12(r, r) + _pack12(r, r)
     f[0x6050:0x605C] = COLOURS
-    f[0x6080:0x6086] = bytes([0x50, 0xFD, 0x00, 0x00, 0xC6, 0x0F])  # IMU horizontal offsets
+    f[0x6080:0x6086] = struct.pack("<3h", 0, 0, 4096)  # level resting 1G vector (+Z up)
     f[0x6086:0x6098] = STICK_PARAMS
     f[0x6098:0x60AA] = STICK_PARAMS
     # 0x8010 and 0x8026 (user calibration) stay 0xFF: none, use the factory values.
@@ -95,11 +120,27 @@ class SwitchProEncoder(Encoder):
     def __init__(self):
         self.timer = 0
         self.full = False  # host asked for full 0x30 reports
+        self.imu_enabled = False  # host enabled 6-axis IMU via subcommand 0x40
+        self._imu_lock = threading.Lock()
+        self._imu_ring: deque[bytes] = deque(maxlen=3)
+        self._last_imu_ts = 0.0
         self.replies: deque[tuple[int, int, bytes]] = deque()  # (ack, subcommand, data)
         self.deck_layout = False
 
     def set_options(self, options: dict):
         self.deck_layout = options.get("switch_deck_layout", False)
+
+    def on_raw_input(self, d: DeckInput, link, deck):
+        """Capture ~200 Hz (5 ms spaced) 6-axis IMU samples for the 3-slot 0x30 report."""
+        if not self.imu_enabled:
+            return
+        now = time.monotonic()
+        if now - self._last_imu_ts < IMU_SAMPLE_INTERVAL:
+            return
+        self._last_imu_ts = now
+        sample = _pack_imu_sample(d)
+        with self._imu_lock:
+            self._imu_ring.append(sample)
 
     def handle_output(self, msg: bytes, mac: bytes):
         # a2 01 <counter> <rumble x8> <subcommand> <args...>
@@ -119,6 +160,12 @@ class SwitchProEncoder(Encoder):
             self.replies.append((0x80, sub, b""))
         elif sub == SUB_TRIGGER_ELAPSED:
             self.replies.append((0x83, sub, b""))
+        elif sub == SUB_ENABLE_IMU and args:
+            self.imu_enabled = bool(args[0])
+            if not self.imu_enabled:
+                with self._imu_lock:
+                    self._imu_ring.clear()
+            self.replies.append((0x80, sub, b""))
         else:  # player/home lights, rumble enable, low power, ...: just acknowledge
             self.replies.append((0x80, sub, b""))
 
@@ -146,7 +193,18 @@ class SwitchProEncoder(Encoder):
             r[13], r[14] = ack, sub
             r[15:15 + len(data)] = data
         else:
-            r[0] = 0x30  # IMU samples stay zero: no gyro (hosts treat all-zero as no data)
+            r[0] = 0x30
+            if self.imu_enabled:
+                with self._imu_lock:
+                    samples = list(self._imu_ring)
+                if not samples and d is not None:
+                    samples = [_pack_imu_sample(d)]
+                if samples:
+                    while len(samples) < 3:
+                        samples.insert(0, samples[0])
+                    r[13:25] = samples[0]
+                    r[25:37] = samples[1]
+                    r[37:49] = samples[2]
         return bytes(r)
 
     def _fill(self, r: bytearray, d: DeckInput):
@@ -206,6 +264,7 @@ class SwitchPro(Profile):
     descriptor = DESCRIPTOR
     report_interval = 0.015  # real controllers send full reports every 15 ms
     host_sniff = True  # the switch sets 15 ms sniff right after connecting
+    native_gyro = True
 
     def new_encoder(self) -> Encoder:
         return SwitchProEncoder()

@@ -62,9 +62,32 @@ PROFILE_CATALOG: list[dict] = [
     {"id": "dualsense_edge", "tier": "primary", "bt_name": "Steam Deck (DualSense Edge)", "native_gyro": True},
     {"id": "dualsense", "tier": "optional", "bt_name": "Steam Deck (DualSense)", "native_gyro": True},
     {"id": "steam_controller", "tier": "optional", "bt_name": "Steam Deck (Steam Controller)", "native_gyro": True},
-    {"id": "switch_pro", "tier": "optional", "bt_name": "Pro Controller", "native_gyro": False},
+    {"id": "switch_pro", "tier": "optional", "bt_name": "Pro Controller", "native_gyro": True},
 ]
 PROFILE_MAP: dict[str, dict] = {p["id"]: p for p in PROFILE_CATALOG}
+
+PAIR_PRESETS: list[dict] = [
+    {"id": "xbox_elite_mouse", "profile": "xbox_elite", "xbox_mouse": True, "tier": "primary",
+     "bt_name": "Steam Deck (Xbox Elite 2)", "native_gyro": False},
+    {"id": "xbox_elite_pure", "profile": "xbox_elite", "xbox_mouse": False, "tier": "primary",
+     "bt_name": "Steam Deck (Xbox Elite 2)", "native_gyro": False},
+    {"id": "dualsense_edge", "profile": "dualsense_edge", "xbox_mouse": True, "tier": "primary",
+     "bt_name": "Steam Deck (DualSense Edge)", "native_gyro": True},
+    {"id": "dualsense", "profile": "dualsense", "xbox_mouse": True, "tier": "optional",
+     "bt_name": "Steam Deck (DualSense)", "native_gyro": True},
+    {"id": "steam_controller", "profile": "steam_controller", "xbox_mouse": True, "tier": "optional",
+     "bt_name": "Steam Deck (Steam Controller)", "native_gyro": True},
+    {"id": "switch_pro", "profile": "switch_pro", "xbox_mouse": True, "tier": "optional",
+     "bt_name": "Pro Controller", "native_gyro": True},
+]
+PAIR_PRESET_MAP: dict[str, dict] = {p["id"]: p for p in PAIR_PRESETS}
+
+
+def preset_id_for(profile_id: str, xbox_mouse: bool = True) -> str:
+    pid = profile_id if profile_id in PROFILE_MAP else DEFAULT_PROFILE
+    if pid == "xbox_elite":
+        return "xbox_elite_mouse" if xbox_mouse else "xbox_elite_pure"
+    return pid
 
 
 def log(msg: str):
@@ -119,6 +142,25 @@ def read_battery() -> tuple[int, bool]:
         return cap, st == "Charging"
     except (OSError, ValueError):
         return 100, False
+
+
+_bt_mac_cache: str = ""
+
+
+def read_bt_mac() -> str:
+    global _bt_mac_cache
+    if _bt_mac_cache:
+        return _bt_mac_cache
+    for path in sorted(glob.glob("/sys/class/bluetooth/hci*/address")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                mac = f.read().strip().upper()
+            if MAC_RE.match(mac):
+                _bt_mac_cache = mac
+                return mac
+        except OSError:
+            continue
+    return ""
 
 
 def extract_accent_hex(img_path: str) -> str:
@@ -505,6 +547,8 @@ class XboxLinkManager:
         self.brightness_pct = -1
         self.brightness_ver = 0
         self._touch_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._running_profile = DEFAULT_PROFILE
+        self._running_xbox_mouse = True
         self._resume_sdgyrodsu = False
         self._resume_sdgyrodsu_if_needed()
 
@@ -526,6 +570,7 @@ class XboxLinkManager:
     def _load_cfg(self) -> dict:
         defaults = {
             "profile": DEFAULT_PROFILE,
+            "xbox_mouse": True,
             "auto_screen_off": True,
             "aod_battery": True,
             "aod_game_cover": True,
@@ -560,11 +605,14 @@ class XboxLinkManager:
                 prof = str(h.get("profile") or DEFAULT_PROFILE)
                 if prof not in PROFILE_MAP:
                     prof = DEFAULT_PROFILE
-                out.append({
+                entry: dict = {
                     "address": str(h.get("address", "")).strip().upper(),
                     "name": str(h.get("name", "") or h.get("address", "")),
                     "profile": prof,
-                })
+                }
+                if prof == "xbox_elite":
+                    entry["xbox_mouse"] = bool(h.get("xbox_mouse", True))
+                out.append(entry)
             return out
         except (OSError, ValueError):
             return []
@@ -578,13 +626,19 @@ class XboxLinkManager:
         for h in all_hosts:
             hp = h.get("profile", DEFAULT_PROFILE)
             pinfo = PROFILE_MAP.get(hp, PROFILE_MAP[DEFAULT_PROFILE])
-            out.append({
+            xm = bool(h.get("xbox_mouse", True)) if hp == "xbox_elite" else True
+            item = {
                 "address": h.get("address", ""),
                 "name": h.get("name", "") or h.get("address", ""),
                 "profile": hp,
+                "preset": preset_id_for(hp, xm),
                 "bt_name": pinfo["bt_name"],
+                "native_gyro": pinfo["native_gyro"],
                 "compatible": hp == profile_id,
-            })
+            }
+            if hp == "xbox_elite":
+                item["xbox_mouse"] = xm
+            out.append(item)
         return out
 
     def _load_hosts(self) -> list[dict]:
@@ -601,9 +655,11 @@ class XboxLinkManager:
 
     def snapshot(self) -> dict:
         pct, chg = read_battery()
+        bt_mac = read_bt_mac()
         with self.lock:
             pid = self._current_profile_id()
             pinfo = PROFILE_MAP[pid]
+            xm = bool(self.cfg.get("xbox_mouse", True))
             if not self.enabled:
                 self.hosts = self._load_hosts()
             else:
@@ -614,11 +670,15 @@ class XboxLinkManager:
                 "state": self.state,
                 "host": self.host,
                 "target": self.target,
+                "bt_mac": bt_mac,
                 "modal_open": self.modal_open,
                 "profile": pid,
+                "preset": preset_id_for(pid, xm),
                 "profile_bt_name": pinfo["bt_name"],
                 "profile_native_gyro": pinfo["native_gyro"],
                 "profiles": PROFILE_CATALOG,
+                "pair_presets": PAIR_PRESETS,
+                "xbox_mouse": xm,
                 "hosts": self.hosts,
                 "all_hosts": all_hosts_view,
                 "screen_off": self.screen_off,
@@ -750,10 +810,13 @@ class XboxLinkManager:
 
     def start(self, pair: bool = False, target_address: str | None = None):
         with self.lifecycle_lock:
+            single_addr: str | None = None
+            open_picker = False
             with self.lock:
                 if self.enabled and self.proc and self.proc.poll() is None:
                     if pair:
                         self.target = ""
+                        self.modal_open = True
                         self._send_locked({"cmd": "pair"})
                     elif target_address:
                         self.target = target_address
@@ -761,22 +824,52 @@ class XboxLinkManager:
                         self._send_locked({"cmd": "connect", "address": target_address})
                     self._notify()
                     return
+
+                # Device-first flow when user toggles Controller Mode ON directly:
+                # - 0 paired devices -> open modal so user chooses a controller preset to pair
+                # - 1 paired device  -> auto-connect with that device's exact saved preset
+                # - 2+ paired devices -> open unified device picker immediately (no wasted bluetoothd restart)
+                if not pair and not target_address:
+                    all_hosts = self._load_all_hosts()
+                    cur_pid = self._current_profile_id()
+                    if len(all_hosts) == 1:
+                        single_addr = all_hosts[0]["address"]
+                    else:
+                        self.all_hosts = all_hosts
+                        self.hosts = self._filter_hosts(all_hosts, cur_pid)
+                        self.modal_open = True
+                        open_picker = True
+            if open_picker:
+                self._notify()
+                return
+            if single_addr:
+                self.connect_host(single_addr)
+                return
+
+            with self.lock:
                 self.enabled = True
                 self.state = "starting"
                 self.target = target_address or ""
                 if target_address:
                     self.modal_open = False
+                elif pair:
+                    self.modal_open = True
                 self.error = ""
                 self.screen_off = False
                 self.stream_view = "stream"
+                profile_id = self._current_profile_id()
+                xbox_mouse = bool(self.cfg.get("xbox_mouse", True))
+                self._running_profile = profile_id
+                self._running_xbox_mouse = xbox_mouse
             self._notify()
             self._start_inhibit()
             self._pause_sdgyrodsu()
-            profile_id = self._current_profile_id()
             cmd = list(DAEMON_CMD) + ["--profile", profile_id]
+            if profile_id == "xbox_elite" and not xbox_mouse:
+                cmd.append("--no-xbox-mouse")
             if not self.cfg.get("auto_screen_off", True):
                 cmd.append("--no-screen-off")
-            log(f"Starting sdcd Steam Deck Controller daemon (profile={profile_id}, pair={pair}, target={target_address or 'auto'})")
+            log(f"Starting sdcd Steam Deck Controller daemon (profile={profile_id}, xbox_mouse={xbox_mouse}, pair={pair}, target={target_address or 'auto'})")
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, bufsize=1,
@@ -789,11 +882,69 @@ class XboxLinkManager:
             ).start()
             threading.Thread(target=self._read_stderr, args=(proc,), daemon=True).start()
 
+    def start_pair(self, profile_id: str | None = None, xbox_mouse: bool | None = None):
+        with self.lifecycle_lock:
+            need_restart = False
+            with self.lock:
+                cur_pid = self._current_profile_id()
+                cur_xm = bool(self.cfg.get("xbox_mouse", True))
+                target_pid = profile_id if profile_id in PROFILE_MAP else cur_pid
+                if target_pid == "xbox_elite":
+                    target_xm = cur_xm if xbox_mouse is None else bool(xbox_mouse)
+                else:
+                    target_xm = True
+                if target_pid != cur_pid or (target_pid == "xbox_elite" and target_xm != cur_xm):
+                    self.cfg["profile"] = target_pid
+                    if target_pid == "xbox_elite":
+                        self.cfg["xbox_mouse"] = target_xm
+                    self._save_cfg()
+                    self.hosts = self._load_hosts()
+                    log(f"Pairing preset selected: profile={target_pid}, xbox_mouse={target_xm}")
+                if self.enabled and (
+                    self._running_profile != target_pid
+                    or (target_pid == "xbox_elite" and self._running_xbox_mouse != target_xm)
+                ):
+                    need_restart = True
+                self.modal_open = True
+            self._notify()
+            if need_restart:
+                self.stop()
+            self.start(pair=True)
+
     def connect_host(self, address: str):
-        addr = (address or "").strip()
+        addr = (address or "").strip().upper()
         if not addr:
             return
-        self.start(pair=False, target_address=addr)
+        with self.lifecycle_lock:
+            all_hosts = self._load_all_hosts()
+            host = next((h for h in all_hosts if h["address"].upper() == addr), None)
+            need_restart = False
+            with self.lock:
+                cur_pid = self._current_profile_id()
+                cur_xm = bool(self.cfg.get("xbox_mouse", True))
+                target_pid = cur_pid
+                target_xm = cur_xm
+                if host is not None and host.get("profile") in PROFILE_MAP:
+                    target_pid = host["profile"]
+                    if target_pid == "xbox_elite":
+                        target_xm = bool(host.get("xbox_mouse", True))
+                if target_pid != cur_pid or (target_pid == "xbox_elite" and target_xm != cur_xm):
+                    self.cfg["profile"] = target_pid
+                    if target_pid == "xbox_elite":
+                        self.cfg["xbox_mouse"] = target_xm
+                    self._save_cfg()
+                    self.hosts = self._filter_hosts(all_hosts, target_pid)
+                    log(f"Auto-switched profile for {host['name'] if host else addr}: {cur_pid} -> {target_pid} (xbox_mouse={target_xm})")
+                if self.enabled and (
+                    self._running_profile != target_pid
+                    or (target_pid == "xbox_elite" and self._running_xbox_mouse != target_xm)
+                ):
+                    need_restart = True
+                self.modal_open = False
+            self._notify()
+            if need_restart:
+                self.stop()
+            self.start(pair=False, target_address=addr)
 
     def stop(self):
         with self.lifecycle_lock:
@@ -893,8 +1044,28 @@ class XboxLinkManager:
                 self._apply_screen_off(not self.screen_off)
 
     def set_option(self, key: str, val: bool):
-        if key not in ("auto_screen_off", "aod_battery", "aod_game_cover"):
+        if key not in ("auto_screen_off", "aod_battery", "aod_game_cover", "xbox_mouse"):
             return
+        if key == "xbox_mouse":
+            bval = bool(val)
+            with self.lifecycle_lock:
+                restart_pair: bool | None = None
+                with self.lock:
+                    self.cfg["xbox_mouse"] = bval
+                    self._save_cfg()
+                    if self.enabled and self._running_profile == "xbox_elite":
+                        if self.state == "connected":
+                            # Live toggle: immediately enable/disable mouse reports without dropping connection
+                            self._send_locked({"cmd": "options", "xbox_mouse": bval})
+                        elif self._running_xbox_mouse != bval:
+                            # Idle/pairing: restart sdcd so the SDP descriptor advertised to new hosts updates
+                            restart_pair = (self.state == "pairing")
+                self._notify()
+                if restart_pair is not None:
+                    self.stop()
+                    self.start(pair=restart_pair)
+            return
+
         with self.lock:
             self.cfg[key] = bool(val)
             self._save_cfg()
@@ -1502,6 +1673,18 @@ I18N_JS = (
     const locMap = (s && s.profileMeta) || {};
     return Object.assign({}, enMap[id] || enMap.xbox_elite || { name: id, short: "" }, locMap[id] || {});
   }
+  function presetIdFor(profile, xboxMouse) {
+    const pid = profile || "xbox_elite";
+    if (pid === "xbox_elite") return xboxMouse === false ? "xbox_elite_pure" : "xbox_elite_mouse";
+    return pid;
+  }
+  function getPresetMeta(s, presetId) {
+    const id = presetId || "xbox_elite_mouse";
+    const enMap = (I18N.en && I18N.en.presetMeta) || {};
+    const locMap = (s && s.presetMeta) || {};
+    const base = enMap[id] || enMap.xbox_elite_mouse || getProfileMeta(s, id);
+    return Object.assign({}, base, locMap[id] || {});
+  }
   function fmtStr(tpl, vars) {
     let out = String(tpl || "");
     if (vars) {
@@ -1516,9 +1699,9 @@ I18N_JS = (
 
 QUICKACCESS_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_QA_V11__) return "already";
+  if (window.__XBOX_LINK_QA_V14__) return "already";
   if (window.__xlQaCleanup) { try { window.__xlQaCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_QA_V11__ = true;
+  window.__XBOX_LINK_QA_V14__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-qa-style", "xbox-link-qa-style-v2", "xbox-link-qa-style-v3", "xbox-link-qa-style-v4"]) {
@@ -1609,8 +1792,23 @@ QUICKACCESS_JS = r"""
       display: none;
     }
     .xl-qa-sub.show { display: block; }
+    .xl-qa-sub-in { display: inline; }
     .xl-qa-row-v4.xl-focused .xl-qa-sub, .xl-qa-row-v4.gpfocus .xl-qa-sub {
       color: rgba(14, 20, 27, 0.72);
+    }
+    .xl-qa-row-v4.xl-focused .xl-qa-sub.xl-scroll, .xl-qa-row-v4.gpfocus .xl-qa-sub.xl-scroll {
+      text-overflow: clip;
+    }
+    .xl-qa-row-v4.xl-focused .xl-qa-sub.xl-scroll .xl-qa-sub-in,
+    .xl-qa-row-v4.gpfocus .xl-qa-sub.xl-scroll .xl-qa-sub-in {
+      display: inline-block;
+      will-change: transform;
+      animation: xlQaMarquee var(--xl-dur, 6s) linear infinite;
+    }
+    @keyframes xlQaMarquee {
+      0%, 16% { transform: translateX(0); }
+      58%, 74% { transform: translateX(var(--xl-shift, 0px)); }
+      100% { transform: translateX(0); }
     }
     /* Exact native SteamOS toggle pill (38x22, #1a9fff ON, 22px white thumb) */
     .xl-sw {
@@ -1706,6 +1904,40 @@ QUICKACCESS_JS = r"""
     });
   }
 
+  function updateSubMarquee(row) {
+    if (!row) return;
+    const sub = row.querySelector(".xl-qa-sub");
+    const inner = sub ? sub.querySelector(".xl-qa-sub-in") : null;
+    if (!sub || !inner || !sub.classList.contains("show")) {
+      if (sub) sub.classList.remove("xl-scroll");
+      return;
+    }
+    const cw = sub.clientWidth;
+    if (cw <= 0) {
+      sub.classList.remove("xl-scroll");
+      return;
+    }
+    const rectW = inner.getBoundingClientRect ? inner.getBoundingClientRect().width : 0;
+    const sw = rectW > 0 ? rectW : sub.scrollWidth;
+    const overflow = Math.ceil(sw - cw);
+    if (overflow > 2) {
+      const sign = sec.dir === "rtl" ? 1 : -1;
+      const nextShift = (sign * (overflow + 8)) + "px";
+      const nextDur = Math.max(4.5, Math.min(14, (overflow / 38) * 2.4 + 2.2)).toFixed(2) + "s";
+      if (inner.style.getPropertyValue("--xl-shift") !== nextShift) {
+        inner.style.setProperty("--xl-shift", nextShift);
+      }
+      if (inner.style.getPropertyValue("--xl-dur") !== nextDur) {
+        inner.style.setProperty("--xl-dur", nextDur);
+      }
+      sub.classList.add("xl-scroll");
+    } else {
+      sub.classList.remove("xl-scroll");
+      inner.style.removeProperty("--xl-shift");
+      inner.style.removeProperty("--xl-dur");
+    }
+  }
+
   function regNav(tree, parent, el, opts) {
     const node = tree.CreateNode(parent, parent ? parent.m_FocusRing : null);
     const props = Object.assign({}, opts || {});
@@ -1725,6 +1957,8 @@ QUICKACCESS_JS = r"""
         el.classList.toggle("xl-focused", !!focused);
         if (focused) {
           try { el.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch (e) {}
+          updateSubMarquee(el);
+          requestAnimationFrame(() => updateSubMarquee(el));
         }
       });
     }
@@ -1767,7 +2001,7 @@ QUICKACCESS_JS = r"""
         </div>
         <div class="xl-qa-txt-col">
           <div class="xl-qa-lbl" id="xl-qa-main-lbl">Controller mode</div>
-          <div class="xl-qa-sub" id="xl-qa-main-sub"></div>
+          <div class="xl-qa-sub" id="xl-qa-main-sub"><span class="xl-qa-sub-in"></span></div>
         </div>
       </div>
       <div class="xl-sw" id="xl-qa-main-sw"><div class="xl-sw-thumb"></div></div>
@@ -1854,8 +2088,10 @@ QUICKACCESS_JS = r"""
 
   function qaHostList(st) {
     if (!st || !st.enabled) return [];
-    const hs = Array.isArray(st.hosts) ? st.hosts : [];
-    return hs.length > 1 ? hs : [];
+    const all = Array.isArray(st.all_hosts) && st.all_hosts.length
+      ? st.all_hosts
+      : (Array.isArray(st.hosts) ? st.hosts : []);
+    return all.length > 1 ? all : [];
   }
 
   function rebuildQaHostRows(hosts, s) {
@@ -1867,6 +2103,9 @@ QUICKACCESS_JS = r"""
       row.className = "xl-qa-row-v4 Focusable";
       row.tabIndex = 0;
       row.dataset.addr = h.address || "";
+      row.dataset.prof = h.profile || "xbox_elite";
+      const hPreset = h.preset || presetIdFor(h.profile, h.xbox_mouse);
+      const hMeta = getPresetMeta(s, hPreset);
       row.innerHTML = `
         <div class="xl-qa-label-wrap">
           <div class="xl-qa-ico">
@@ -1875,11 +2114,12 @@ QUICKACCESS_JS = r"""
               <path d="M8 21h8M12 17v4"></path>
             </svg>
           </div>
-          <div class="xl-qa-txt-col"><div class="xl-qa-lbl"></div></div>
+          <div class="xl-qa-txt-col"><div class="xl-qa-lbl"></div><div class="xl-qa-sub show"><span class="xl-qa-sub-in"></span></div></div>
         </div>
         <div class="xl-action-pill"></div>
       `;
-      row.querySelector(".xl-qa-lbl").textContent = h.name || h.address || "PC";
+      row.querySelector(".xl-qa-lbl").textContent = h.name || h.address || "Bluetooth";
+      row.querySelector(".xl-qa-sub-in").textContent = hMeta.name || h.profile || "";
       row.querySelector(".xl-action-pill").textContent = s.connectBtn;
       bindActivate(row, () => post("/connect", { address: h.address }));
       hostsBox.appendChild(row);
@@ -1900,7 +2140,7 @@ QUICKACCESS_JS = r"""
     if (!tsNode || !tsNode.m_Tree) return;
     const curLang = getLang(curState);
     const hosts = qaHostList(curState);
-    const hostSig = hosts.map(h => (h.address || "") + ":" + (h.name || "")).join("|");
+    const hostSig = hosts.map(h => (h.address || "") + ":" + (h.name || "") + ":" + (h.preset || presetIdFor(h.profile, h.xbox_mouse))).join("|");
     if (mountedParentNode === tsNode && mountedQaLang === curLang && mountedHostSig === hostSig) return;
 
     const s = getStrings(curState);
@@ -1937,7 +2177,7 @@ QUICKACCESS_JS = r"""
       regs.push(regNav(tree, tsNode, pairRow, {
         focusable: true, noFocusRing: true, navKey: "xl_qa_pair",
         scrollIntoViewWhenChildFocused: true,
-        actionDescriptionMap: { 1: s.actPair },
+        actionDescriptionMap: { 1: s.actSelect || s.actPair },
       }));
       navCleanups = regs.reverse().map(r => r.cleanup);
       mountedParentNode = tsNode;
@@ -1965,8 +2205,8 @@ QUICKACCESS_JS = r"""
     sec.querySelector("#xl-qa-main-lbl").textContent = s.main;
     sec.querySelector("#xl-qa-cover-lbl").textContent = s.cover;
     sec.querySelector("#xl-qa-aod-lbl").textContent = s.aod;
-    sec.querySelector("#xl-qa-pair-lbl").textContent = s.pair;
-    sec.querySelector("#xl-qa-pair-btn").textContent = s.pairBtn;
+    sec.querySelector("#xl-qa-pair-lbl").textContent = s.devicesRow || s.pair;
+    sec.querySelector("#xl-qa-pair-btn").textContent = s.openBtn || s.pairBtn;
 
     sec.querySelector("#xl-qa-main-sw").classList.toggle("on", on);
     sec.querySelector("#xl-qa-cover-sw").classList.toggle("on", !!st.aod_game_cover);
@@ -1981,21 +2221,40 @@ QUICKACCESS_JS = r"""
       else pill.textContent = s.connectBtn;
     }
 
-    const pmeta = getProfileMeta(s, st.profile);
-    const profName = pmeta.name || "Xbox Elite 2";
+    const activePreset = st.preset || presetIdFor(st.profile, st.xbox_mouse);
+    const pmeta = getPresetMeta(s, activePreset);
+    const profName = pmeta.name || "Xbox Elite 2 + Mouse";
+    const allHosts = Array.isArray(st.all_hosts) ? st.all_hosts : [];
     const sub = sec.querySelector("#xl-qa-main-sub");
+    const subIn = sub.querySelector(".xl-qa-sub-in");
+    let subText = "";
+    let showSub = false;
     if (!on) {
-      sub.textContent = profName;
-      sub.classList.add("show");
+      if (allHosts.length === 1) {
+        const h0 = allHosts[0];
+        const h0Name = h0.name || h0.address || "Bluetooth";
+        const h0Meta = getPresetMeta(s, h0.preset || presetIdFor(h0.profile, h0.xbox_mouse));
+        subText = h0Name + " · " + (h0Meta.name || profName);
+        showSub = true;
+      } else if (allHosts.length > 1) {
+        subText = fmtStr(s.pairedCountFmt || "{n} paired devices", { n: allHosts.length });
+        showSub = true;
+      }
     } else {
-      if (st.state === "connected") sub.textContent = s.connected + " · " + (st.host || "Windows") + " · " + profName;
-      else if (st.state === "choose_host") sub.textContent = s.chooseHost + " · " + profName;
-      else if (st.state === "pairing") sub.textContent = s.pairing + " · " + profName;
-      else if (st.state === "reconnecting") sub.textContent = s.connecting + " · " + profName;
-      else if (st.state === "error") sub.textContent = st.error || s.error;
-      else sub.textContent = s.starting + " · " + profName;
-      sub.classList.add("show");
+      if (st.state === "connected") subText = s.connected + " · " + (st.host || "Bluetooth") + " · " + profName;
+      else if (st.state === "choose_host") subText = s.chooseHost;
+      else if (st.state === "pairing") subText = s.pairing + " · " + profName;
+      else if (st.state === "reconnecting") subText = s.connecting + " · " + profName;
+      else if (st.state === "error") subText = st.error || s.error;
+      else subText = s.starting + " · " + profName;
+      showSub = true;
     }
+    if (subIn && subIn.textContent !== subText) subIn.textContent = subText;
+    sub.classList.toggle("show", showSub);
+    requestAnimationFrame(() => {
+      updateSubMarquee(mainRow);
+      for (const r of hostRows) updateSubMarquee(r);
+    });
 
     if (on && st.screen_off) {
       document.documentElement.style.opacity = "0";
@@ -2013,19 +2272,19 @@ QUICKACCESS_JS = r"""
     unmountNav();
     sec.remove();
     style.remove();
-    delete window.__XBOX_LINK_QA_V11__;
+    delete window.__XBOX_LINK_QA_V14__;
   };
   mountIntoQuickAccess();
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateQA(st)).catch(() => {});
-  return "installed_qa_v10";
+  return "installed_qa_v14";
 })()
 """
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V28__) return "already";
+  if (window.__XBOX_LINK_BP_V31__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V28__ = true;
+  window.__XBOX_LINK_BP_V31__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -3536,18 +3795,11 @@ BIGPICTURE_JS = r"""
   let modalHostRows = [];
   let modalAllRows = [];
   let modalFocusIdx = 0;
-  let modalSubAction = 0; // 0 = Primary action (Connect/Re-pair), 1 = Forget (on host rows)
-  let localModalMode = ""; // "" | "profile" | "info" | "repair"
+  let modalSubAction = 0; // 0 = Connect, 1 = Forget (on host rows)
+  let localModalMode = ""; // "" | "pair_pick" | "info"
   let infoReturnTo = "";
-  let pendingProfileId = "";
 
   function closeActiveModal() {
-    if (localModalMode === "repair") {
-      localModalMode = "profile";
-      pendingProfileId = "";
-      syncModal(curState, getStrings(curState));
-      return;
-    }
     if (localModalMode === "info" && infoReturnTo) {
       localModalMode = infoReturnTo;
       infoReturnTo = "";
@@ -3557,7 +3809,6 @@ BIGPICTURE_JS = r"""
     if (localModalMode) {
       localModalMode = "";
       infoReturnTo = "";
-      pendingProfileId = "";
       syncModal(curState, getStrings(curState));
       return;
     }
@@ -3570,27 +3821,14 @@ BIGPICTURE_JS = r"""
     syncModal(curState, getStrings(curState));
   }
 
-  function requestProfileSwitch(targetPid) {
-    const curPid = curState.profile || "xbox_elite";
-    if (!targetPid || targetPid === curPid) {
-      localModalMode = "";
-      infoReturnTo = "";
-      pendingProfileId = "";
-      syncModal(curState, getStrings(curState));
-      return;
-    }
-    const allHosts = Array.isArray(curState.all_hosts) ? curState.all_hosts : [];
-    const incompatible = allHosts.filter(h => (h.profile || "xbox_elite") !== targetPid);
-    if (incompatible.length > 0) {
-      pendingProfileId = targetPid;
-      localModalMode = "repair";
-      syncModal(curState, getStrings(curState));
-      return;
-    }
+  function startPresetPairing(preset) {
+    if (!preset) return;
     localModalMode = "";
     infoReturnTo = "";
-    pendingProfileId = "";
-    post("/profile", { profile: targetPid, start_pairing: false });
+    post("/pair", {
+      profile: preset.profile || "xbox_elite",
+      xbox_mouse: preset.xbox_mouse !== false,
+    });
     syncModal(curState, getStrings(curState));
   }
 
@@ -3754,7 +3992,6 @@ BIGPICTURE_JS = r"""
         if (isDown) {
           localModalMode = "";
           infoReturnTo = "";
-          pendingProfileId = "";
           post("/modal/close");
           syncModal(curState, getStrings(curState));
         }
@@ -3789,14 +4026,15 @@ BIGPICTURE_JS = r"""
     });
   }
 
-  function getCatalog(st) {
-    if (st && Array.isArray(st.profiles) && st.profiles.length) return st.profiles;
+  function getPresets(st) {
+    if (st && Array.isArray(st.pair_presets) && st.pair_presets.length) return st.pair_presets;
     return [
-      { id: "xbox_elite", tier: "primary", bt_name: "Steam Deck (Xbox Elite 2)", native_gyro: false },
-      { id: "dualsense_edge", tier: "primary", bt_name: "Steam Deck (DualSense Edge)", native_gyro: true },
-      { id: "dualsense", tier: "optional", bt_name: "Steam Deck (DualSense)", native_gyro: true },
-      { id: "steam_controller", tier: "optional", bt_name: "Steam Deck (Steam Controller)", native_gyro: true },
-      { id: "switch_pro", tier: "optional", bt_name: "Pro Controller", native_gyro: false },
+      { id: "xbox_elite_mouse", profile: "xbox_elite", xbox_mouse: true, tier: "primary", bt_name: "Steam Deck (Xbox Elite 2)", native_gyro: false },
+      { id: "xbox_elite_pure", profile: "xbox_elite", xbox_mouse: false, tier: "primary", bt_name: "Steam Deck (Xbox Elite 2)", native_gyro: false },
+      { id: "dualsense_edge", profile: "dualsense_edge", xbox_mouse: true, tier: "primary", bt_name: "Steam Deck (DualSense Edge)", native_gyro: true },
+      { id: "dualsense", profile: "dualsense", xbox_mouse: true, tier: "optional", bt_name: "Steam Deck (DualSense)", native_gyro: true },
+      { id: "steam_controller", profile: "steam_controller", xbox_mouse: true, tier: "optional", bt_name: "Steam Deck (Steam Controller)", native_gyro: true },
+      { id: "switch_pro", profile: "switch_pro", xbox_mouse: true, tier: "optional", bt_name: "Pro Controller", native_gyro: true },
     ];
   }
 
@@ -3814,15 +4052,16 @@ BIGPICTURE_JS = r"""
     }
 
     const curLang = getLang(st);
-    const curPid = st.profile || "xbox_elite";
-    const catalog = getCatalog(st);
+    const activePreset = st.preset || presetIdFor(st.profile, st.xbox_mouse);
+    const presets = getPresets(st);
     const allHosts = Array.isArray(st.all_hosts) ? st.all_hosts : (Array.isArray(st.hosts) ? st.hosts : []);
     const btName = st.profile_bt_name || "Steam Deck (Xbox Elite 2)";
-    const hostSig = allHosts.map(h => (h.address || "") + ":" + (h.name || "") + ":" + (h.profile || "") + ":" + (h.compatible ? "1" : "0")).join("|");
-    const renderSig = [mode, curLang, curPid, pendingProfileId, hostSig].join("||");
+    const activeMeta = getPresetMeta(s, activePreset);
+    const hostSig = allHosts.map(h => (h.address || "") + ":" + (h.name || "") + ":" + (h.preset || presetIdFor(h.profile, h.xbox_mouse))).join("|");
+    const renderSig = [mode, curLang, hostSig].join("||");
 
     modalBox.dir = s.rtl ? "rtl" : "ltr";
-    modalBox.classList.toggle("wide", mode === "info");
+    modalBox.classList.toggle("wide", mode === "info" || mode === "pair_pick");
     modalBackdrop.classList.add("visible");
 
     const titleEl = modalBackdrop.querySelector("#xl-modal-title-v10");
@@ -3830,31 +4069,24 @@ BIGPICTURE_JS = r"""
     const closeLbl = modalBackdrop.querySelector("#xl-modal-close-lbl");
 
     if (mode === "connect") {
-      titleEl.textContent = s.section + " · " + (getProfileMeta(s, curPid).name || curPid);
+      titleEl.textContent = s.section;
       subEl.textContent = st.state === "choose_host" ? s.chooseHost : s.modalSub;
       closeLbl.textContent = s.closeBtn;
       if (st.enabled && st.state === "pairing") {
-        modalPairBannerTxt.textContent = fmtStr(s.readyPairFmt || s.readyPair, { bt: btName });
+        modalPairBannerTxt.textContent = fmtStr(s.readyPairFmt || s.readyPair, { bt: btName, preset: activeMeta.name || btName });
         modalPairBanner.classList.add("visible");
       } else {
         modalPairBanner.classList.remove("visible");
       }
-    } else if (mode === "profile") {
-      titleEl.textContent = s.profileModalTitle;
-      subEl.textContent = s.profileModalSub;
-      closeLbl.textContent = s.closeBtn;
+    } else if (mode === "pair_pick") {
+      titleEl.textContent = s.pair;
+      subEl.textContent = s.pairPickSub || s.profileModalSub;
+      closeLbl.textContent = s.backBtn || s.closeBtn;
       modalPairBanner.classList.remove("visible");
     } else if (mode === "info") {
       titleEl.textContent = s.infoModalTitle;
       subEl.textContent = s.infoModalSub;
-      closeLbl.textContent = s.closeBtn;
-      modalPairBanner.classList.remove("visible");
-    } else if (mode === "repair") {
-      const newMeta = getProfileMeta(s, pendingProfileId);
-      const curMeta = getProfileMeta(s, curPid);
-      titleEl.textContent = s.repairTitle;
-      subEl.textContent = (curMeta.name || curPid) + " → " + (newMeta.name || pendingProfileId);
-      closeLbl.textContent = s.cancelBtn;
+      closeLbl.textContent = s.backBtn || s.closeBtn;
       modalPairBanner.classList.remove("visible");
     }
 
@@ -3876,13 +4108,12 @@ BIGPICTURE_JS = r"""
           modalBody.appendChild(secLbl);
 
           for (const h of allHosts) {
-            const compat = h.compatible !== false;
-            const hMeta = getProfileMeta(s, h.profile || "xbox_elite");
+            const hPreset = h.preset || presetIdFor(h.profile, h.xbox_mouse);
+            const hMeta = getPresetMeta(s, hPreset);
             const row = document.createElement("div");
-            row.className = "xl-modal-row Focusable" + (compat ? "" : " dimmed");
+            row.className = "xl-modal-row Focusable";
             row.tabIndex = 0;
             row.dataset.addr = h.address || "";
-            row.dataset.compat = compat ? "1" : "0";
             row.innerHTML = `
               <div class="xl-modal-row-left">
                 <div class="xl-modal-row-ico">
@@ -3903,17 +4134,11 @@ BIGPICTURE_JS = r"""
             `;
             const connectPill = row.querySelector(".xl-modal-connect");
             const forgetPill = row.querySelector(".xl-modal-forget");
-            row.querySelector(".xl-modal-row-lbl").textContent = h.name || h.address || "PC";
-            row.querySelector(".xl-modal-row-sub").textContent = compat
-              ? fmtStr(s.pairedAs, { profile: hMeta.name || h.profile })
-              : fmtStr(s.pairedAs, { profile: hMeta.name || h.profile }) + " · " + s.repairNeeded;
-            connectPill.textContent = compat ? s.connectBtn : s.repairPill;
-            if (!compat) connectPill.classList.add("warn");
+            row.querySelector(".xl-modal-row-lbl").textContent = h.name || h.address || "Bluetooth";
+            row.querySelector(".xl-modal-row-sub").textContent = fmtStr(s.pairedAs, { profile: hMeta.name || h.profile || "" });
+            connectPill.textContent = s.connectBtn;
             forgetPill.textContent = s.forgetBtn || "Forget";
-            bindActivate(row, () => {
-              if (compat) post("/connect", { address: h.address });
-              else post("/repair", { address: h.address });
-            });
+            bindActivate(row, () => post("/connect", { address: h.address }));
             let lastForgetAt = 0;
             const fireForget = () => {
               const now = Date.now();
@@ -3952,18 +4177,22 @@ BIGPICTURE_JS = r"""
                 <path d="M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9"></path>
               </svg>
             </div>
-            <div class="xl-modal-row-lbl"></div>
+            <div class="xl-modal-row-txt">
+              <div class="xl-modal-row-lbl"></div>
+              <div class="xl-modal-row-sub"></div>
+            </div>
           </div>
           <div class="xl-modal-pill" id="xl-modal-pair-pill"></div>
         `;
         pairRow.querySelector(".xl-modal-row-lbl").textContent = s.pair;
-        bindActivate(pairRow, () => post("/pair"));
+        pairRow.querySelector(".xl-modal-row-sub").textContent = s.pairPickHint || s.pairDesc;
+        bindActivate(pairRow, () => openLocalModal("pair_pick", ""));
         modalBody.appendChild(pairRow);
         rows.push(pairRow);
 
-      } else if (mode === "profile") {
+      } else if (mode === "pair_pick") {
         for (const [tier, heading] of [["primary", s.profilePrimary], ["optional", s.profileOptional]]) {
-          const group = catalog.filter(p => p.tier === tier);
+          const group = presets.filter(p => p.tier === tier);
           if (!group.length) continue;
           const lbl = document.createElement("div");
           lbl.className = "xl-modal-sec-lbl";
@@ -3971,8 +4200,7 @@ BIGPICTURE_JS = r"""
           modalBody.appendChild(lbl);
 
           for (const p of group) {
-            const pmeta = getProfileMeta(s, p.id);
-            const isActive = p.id === curPid;
+            const pmeta = getPresetMeta(s, p.id);
             const row = document.createElement("div");
             row.className = "xl-modal-row Focusable";
             row.tabIndex = 0;
@@ -3988,17 +4216,15 @@ BIGPICTURE_JS = r"""
                 </div>
                 <div class="xl-modal-row-txt">
                   <div class="xl-modal-row-lbl"></div>
-                  <div class="xl-modal-row-sub"></div>
+                  <div class="xl-modal-row-sub" style="white-space:normal;"></div>
                 </div>
               </div>
               <div class="xl-modal-pill"></div>
             `;
             row.querySelector(".xl-modal-row-lbl").textContent = pmeta.name || p.id;
             row.querySelector(".xl-modal-row-sub").textContent = pmeta.short || p.bt_name;
-            const pill = row.querySelector(".xl-modal-pill");
-            pill.textContent = isActive ? s.profileActive : s.actSelect;
-            if (isActive) pill.classList.add("ok");
-            bindActivate(row, () => requestProfileSwitch(p.id));
+            row.querySelector(".xl-modal-pill").textContent = s.pairBtn;
+            bindActivate(row, () => startPresetPairing(p));
             modalBody.appendChild(row);
             rows.push(row);
           }
@@ -4024,13 +4250,13 @@ BIGPICTURE_JS = r"""
         `;
         guideRow.querySelector(".xl-modal-row-lbl").textContent = s.profileGuideRow;
         guideRow.querySelector(".xl-modal-pill").textContent = s.profileInfoBtn;
-        bindActivate(guideRow, () => openLocalModal("info", "profile"));
+        bindActivate(guideRow, () => openLocalModal("info", "pair_pick"));
         modalBody.appendChild(guideRow);
         rows.push(guideRow);
 
       } else if (mode === "info") {
         for (const [tier, heading] of [["primary", s.profilePrimary], ["optional", s.profileOptional]]) {
-          const group = catalog.filter(p => p.tier === tier);
+          const group = presets.filter(p => p.tier === tier);
           if (!group.length) continue;
           const lbl = document.createElement("div");
           lbl.className = "xl-modal-sec-lbl";
@@ -4038,8 +4264,7 @@ BIGPICTURE_JS = r"""
           modalBody.appendChild(lbl);
 
           for (const p of group) {
-            const pmeta = getProfileMeta(s, p.id);
-            const isActive = p.id === curPid;
+            const pmeta = getPresetMeta(s, p.id);
             const card = document.createElement("div");
             card.className = "xl-info-card Focusable";
             card.tabIndex = 0;
@@ -4057,9 +4282,7 @@ BIGPICTURE_JS = r"""
               </div>
             `;
             card.querySelector(".xl-info-name").textContent = pmeta.name || p.id;
-            const pill = card.querySelector(".xl-modal-pill");
-            pill.textContent = isActive ? s.infoSelectedBtn : s.infoSelectBtn;
-            if (isActive) pill.classList.add("ok");
+            card.querySelector(".xl-modal-pill").textContent = s.pairBtn;
             const ks = card.querySelectorAll(".xl-info-k");
             ks[0].textContent = s.infoGyroLbl + ":";
             ks[1].textContent = s.infoBackLbl + ":";
@@ -4071,92 +4294,11 @@ BIGPICTURE_JS = r"""
             card.querySelector(".xl-info-v-pads").textContent = pmeta.pads || "";
             card.querySelector(".xl-info-v-batt").textContent = pmeta.batt || "";
             card.querySelector(".xl-info-v-best").textContent = pmeta.best || "";
-            bindActivate(card, () => requestProfileSwitch(p.id));
+            bindActivate(card, () => startPresetPairing(p));
             modalBody.appendChild(card);
             rows.push(card);
           }
         }
-
-      } else if (mode === "repair") {
-        const targetInfo = catalog.find(p => p.id === pendingProfileId) || catalog[0];
-        const incompatible = allHosts.filter(h => (h.profile || "xbox_elite") !== pendingProfileId);
-        const oldNames = Array.from(new Set(incompatible.map(h => h.bt_name || "Steam Deck (Xbox Elite 2)"))).join(" / ");
-        const newBt = (targetInfo && targetInfo.bt_name) || pendingProfileId;
-        const addrs = incompatible.map(h => h.address).filter(Boolean);
-
-        const warn = document.createElement("div");
-        warn.className = "xl-modal-warn-box";
-        warn.innerHTML = `
-          <div class="xl-w-intro"></div>
-          <div class="xl-modal-warn-step xl-w-s1"></div>
-          <div class="xl-modal-warn-step xl-w-s2"></div>
-        `;
-        warn.querySelector(".xl-w-intro").textContent = s.repairIntro;
-        warn.querySelector(".xl-w-s1").textContent = fmtStr(s.repairStep1, { old: oldNames });
-        warn.querySelector(".xl-w-s2").textContent = fmtStr(s.repairStep2, { new: newBt });
-        modalBody.appendChild(warn);
-
-        const repairNowRow = document.createElement("div");
-        repairNowRow.className = "xl-modal-row Focusable";
-        repairNowRow.tabIndex = 0;
-        repairNowRow.innerHTML = `
-          <div class="xl-modal-row-left">
-            <div class="xl-modal-row-ico">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9"></path>
-              </svg>
-            </div>
-            <div class="xl-modal-row-txt">
-              <div class="xl-modal-row-lbl"></div>
-              <div class="xl-modal-row-sub"></div>
-            </div>
-          </div>
-          <div class="xl-modal-pill active"></div>
-        `;
-        repairNowRow.querySelector(".xl-modal-row-lbl").textContent = s.repairNowBtn;
-        repairNowRow.querySelector(".xl-modal-row-sub").textContent = s.repairNowDesc;
-        repairNowRow.querySelector(".xl-modal-pill").textContent = s.pairBtn;
-        bindActivate(repairNowRow, () => {
-          const target = pendingProfileId;
-          localModalMode = "";
-          infoReturnTo = "";
-          pendingProfileId = "";
-          post("/profile", { profile: target, repair_addresses: addrs, start_pairing: true });
-          syncModal(curState, getStrings(curState));
-        });
-        modalBody.appendChild(repairNowRow);
-        rows.push(repairNowRow);
-
-        const switchOnlyRow = document.createElement("div");
-        switchOnlyRow.className = "xl-modal-row Focusable";
-        switchOnlyRow.tabIndex = 0;
-        switchOnlyRow.innerHTML = `
-          <div class="xl-modal-row-left">
-            <div class="xl-modal-row-ico">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="20 6 9 17 4 12"></polyline>
-              </svg>
-            </div>
-            <div class="xl-modal-row-txt">
-              <div class="xl-modal-row-lbl"></div>
-              <div class="xl-modal-row-sub"></div>
-            </div>
-          </div>
-          <div class="xl-modal-pill"></div>
-        `;
-        switchOnlyRow.querySelector(".xl-modal-row-lbl").textContent = s.repairOnlyBtn;
-        switchOnlyRow.querySelector(".xl-modal-row-sub").textContent = s.repairOnlyDesc;
-        switchOnlyRow.querySelector(".xl-modal-pill").textContent = s.actSelect;
-        bindActivate(switchOnlyRow, () => {
-          const target = pendingProfileId;
-          localModalMode = "";
-          infoReturnTo = "";
-          pendingProfileId = "";
-          post("/profile", { profile: target, start_pairing: false });
-          syncModal(curState, getStrings(curState));
-        });
-        modalBody.appendChild(switchOnlyRow);
-        rows.push(switchOnlyRow);
       }
 
       modalAllRows = [...rows, modalCloseRow];
@@ -4186,12 +4328,8 @@ BIGPICTURE_JS = r"""
       const tgt = (st.target || "").toUpperCase();
       for (const row of modalHostRows) {
         const addr = (row.dataset.addr || "").toUpperCase();
-        const compat = row.dataset.compat === "1";
         const pill = row.querySelector(".xl-modal-connect");
-        if (!compat) {
-          pill.textContent = s.repairPill;
-          pill.className = "xl-modal-pill xl-modal-connect warn";
-        } else if (st.enabled && st.state === "connected" && addr && addr === tgt) {
+        if (st.enabled && st.state === "connected" && addr && addr === tgt) {
           pill.textContent = s.connected;
           pill.className = "xl-modal-pill xl-modal-connect ok";
         } else if (st.enabled && (st.state === "reconnecting" || st.state === "starting") && addr && addr === tgt) {
@@ -4226,7 +4364,7 @@ BIGPICTURE_JS = r"""
   }
   window.addEventListener("keydown", onModalKeyDown, true);
 
-  // Native Settings -> Bluetooth Section (pure SteamOS rows, zero outer card)
+  // Native Settings -> Bluetooth Section (4 clean SteamOS rows, zero outer card)
   const btSec = document.createElement("div");
   btSec.id = "xl-bt-sec-v4";
   btSec.className = "Panel";
@@ -4249,43 +4387,19 @@ BIGPICTURE_JS = r"""
       </div>
       <div class="xl-bt-sw" id="xl-bt-main-sw"><div class="xl-bt-sw-thumb"></div></div>
     </div>
-    <div class="xl-bt-row-v4 Focusable" id="xl-bt-profile-v4" tabindex="0">
+    <div class="xl-bt-row-v4 Focusable" id="xl-bt-pair-v4" tabindex="0">
       <div class="xl-bt-left">
         <div class="xl-bt-ico">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="4" y1="21" x2="4" y2="14"></line>
-            <line x1="4" y1="10" x2="4" y2="3"></line>
-            <line x1="12" y1="21" x2="12" y2="12"></line>
-            <line x1="12" y1="8" x2="12" y2="3"></line>
-            <line x1="20" y1="21" x2="20" y2="16"></line>
-            <line x1="20" y1="12" x2="20" y2="3"></line>
-            <line x1="1" y1="14" x2="7" y2="14"></line>
-            <line x1="9" y1="8" x2="15" y2="8"></line>
-            <line x1="17" y1="16" x2="23" y2="16"></line>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9"></path>
           </svg>
         </div>
         <div class="xl-bt-txt">
-          <div class="xl-bt-lbl" id="xl-bt-profile-lbl">Controller profile</div>
-          <div class="xl-bt-desc" id="xl-bt-profile-desc"></div>
+          <div class="xl-bt-lbl" id="xl-bt-pair-lbl">Devices &amp; pairing</div>
+          <div class="xl-bt-desc" id="xl-bt-pair-desc"></div>
         </div>
       </div>
-      <div class="xl-bt-dropdown-pill"><span id="xl-bt-profile-val">Xbox Elite 2</span><span class="xl-bt-caret">▾</span></div>
-    </div>
-    <div class="xl-bt-row-v4 Focusable" id="xl-bt-pinfo-v4" tabindex="0">
-      <div class="xl-bt-left">
-        <div class="xl-bt-ico">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10"></circle>
-            <line x1="12" y1="16" x2="12" y2="12"></line>
-            <line x1="12" y1="8" x2="12.01" y2="8"></line>
-          </svg>
-        </div>
-        <div class="xl-bt-txt">
-          <div class="xl-bt-lbl" id="xl-bt-pinfo-lbl">Profile guide &amp; recommendations</div>
-          <div class="xl-bt-desc" id="xl-bt-pinfo-desc"></div>
-        </div>
-      </div>
-      <div class="xl-bt-action-pill" id="xl-bt-pinfo-btn">More info</div>
+      <div class="xl-bt-action-pill" id="xl-bt-pair-btn">Open</div>
     </div>
     <div class="xl-bt-row-v4 Focusable" id="xl-bt-cover-v4" tabindex="0">
       <div class="xl-bt-left">
@@ -4320,37 +4434,19 @@ BIGPICTURE_JS = r"""
       </div>
       <div class="xl-bt-sw" id="xl-bt-aod-sw"><div class="xl-bt-sw-thumb"></div></div>
     </div>
-    <div class="xl-bt-row-v4 Focusable" id="xl-bt-pair-v4" tabindex="0">
-      <div class="xl-bt-left">
-        <div class="xl-bt-ico">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9"></path>
-          </svg>
-        </div>
-        <div class="xl-bt-txt">
-          <div class="xl-bt-lbl" id="xl-bt-pair-lbl">Pair new device</div>
-          <div class="xl-bt-desc" id="xl-bt-pair-desc"></div>
-        </div>
-      </div>
-      <div class="xl-bt-action-pill" id="xl-bt-pair-btn">Pair</div>
-    </div>
   `;
 
   let curState = {};
   let loadedCoverVer = -1;
   const btMainRow = btSec.querySelector("#xl-bt-main-v4");
-  const btProfileRow = btSec.querySelector("#xl-bt-profile-v4");
-  const btPInfoRow = btSec.querySelector("#xl-bt-pinfo-v4");
+  const btPairRow = btSec.querySelector("#xl-bt-pair-v4");
   const btCoverRow = btSec.querySelector("#xl-bt-cover-v4");
   const btAodRow = btSec.querySelector("#xl-bt-aod-v4");
-  const btPairRow = btSec.querySelector("#xl-bt-pair-v4");
 
   bindActivate(btMainRow, () => post(curState.enabled ? "/stop" : "/start"));
-  bindActivate(btProfileRow, () => openLocalModal("profile", ""));
-  bindActivate(btPInfoRow, () => openLocalModal("info", ""));
+  bindActivate(btPairRow, () => post("/modal/open"));
   bindActivate(btCoverRow, () => post("/option", { key: "aod_game_cover", value: !curState.aod_game_cover }));
   bindActivate(btAodRow, () => post("/option", { key: "aod_battery", value: !curState.aod_battery }));
-  bindActivate(btPairRow, () => post("/modal/open"));
 
   let btMountedParentNode = null;
   let btMountedLang = null;
@@ -4439,37 +4535,28 @@ BIGPICTURE_JS = r"""
     try {
       const s = getStrings(curState);
       const tree = containerNode.m_Tree;
-      const r1 = regNav(tree, containerNode, btMainRow, {
+      const regs = [];
+      regs.push(regNav(tree, containerNode, btMainRow, {
         focusable: true, noFocusRing: true, navKey: "xl_bt_main",
         scrollIntoViewWhenChildFocused: true,
         actionDescriptionMap: { 1: s.actToggle },
-      });
-      const rProf = regNav(tree, containerNode, btProfileRow, {
-        focusable: true, noFocusRing: true, navKey: "xl_bt_profile",
+      }));
+      regs.push(regNav(tree, containerNode, btPairRow, {
+        focusable: true, noFocusRing: true, navKey: "xl_bt_pair",
         scrollIntoViewWhenChildFocused: true,
-        actionDescriptionMap: { 1: s.actSelect },
-      });
-      const rInfo = regNav(tree, containerNode, btPInfoRow, {
-        focusable: true, noFocusRing: true, navKey: "xl_bt_pinfo",
-        scrollIntoViewWhenChildFocused: true,
-        actionDescriptionMap: { 1: s.actInfo },
-      });
-      const r2 = regNav(tree, containerNode, btCoverRow, {
+        actionDescriptionMap: { 1: s.actSelect || s.actPair },
+      }));
+      regs.push(regNav(tree, containerNode, btCoverRow, {
         focusable: true, noFocusRing: true, navKey: "xl_bt_cover",
         scrollIntoViewWhenChildFocused: true,
         actionDescriptionMap: { 1: s.actToggle },
-      });
-      const r3 = regNav(tree, containerNode, btAodRow, {
+      }));
+      regs.push(regNav(tree, containerNode, btAodRow, {
         focusable: true, noFocusRing: true, navKey: "xl_bt_aod",
         scrollIntoViewWhenChildFocused: true,
         actionDescriptionMap: { 1: s.actToggle },
-      });
-      const r4 = regNav(tree, containerNode, btPairRow, {
-        focusable: true, noFocusRing: true, navKey: "xl_bt_pair",
-        scrollIntoViewWhenChildFocused: true,
-        actionDescriptionMap: { 1: s.actPair },
-      });
-      btNavCleanups = [r4.cleanup, r3.cleanup, r2.cleanup, rInfo.cleanup, rProf.cleanup, r1.cleanup];
+      }));
+      btNavCleanups = regs.reverse().map(r => r.cleanup);
       btMountedParentNode = containerNode;
       btMountedLang = curLang;
       if (containerNode.EnsureChildrenSorted) containerNode.EnsureChildrenSorted(true);
@@ -4483,26 +4570,29 @@ BIGPICTURE_JS = r"""
     const s = getStrings(curState);
     const on = !!st.enabled;
     const dimmed = on && !!st.screen_off;
-    const pmeta = getProfileMeta(s, st.profile);
+    const activePreset = st.preset || presetIdFor(st.profile, st.xbox_mouse);
+    const pmeta = getPresetMeta(s, activePreset);
     const btName = st.profile_bt_name || "Steam Deck (Xbox Elite 2)";
+    const allHosts = Array.isArray(st.all_hosts) ? st.all_hosts : [];
     btSec.dir = s.rtl ? "rtl" : "ltr";
 
-    // 1. Update Settings -> Bluetooth native rows
+    // 1. Update Settings -> Bluetooth native rows (4 clean rows)
     btSec.querySelector("#xl-bt-hdr-v4").textContent = s.section;
     btSec.querySelector("#xl-bt-main-lbl").textContent = s.main;
-    btSec.querySelector("#xl-bt-profile-lbl").textContent = s.profileLbl;
-    btSec.querySelector("#xl-bt-profile-desc").textContent = pmeta.short || btName;
-    btSec.querySelector("#xl-bt-profile-val").textContent = pmeta.name || "Xbox Elite 2";
-    btSec.querySelector("#xl-bt-pinfo-lbl").textContent = s.profileInfoLbl;
-    btSec.querySelector("#xl-bt-pinfo-desc").textContent = s.profileInfoDesc;
-    btSec.querySelector("#xl-bt-pinfo-btn").textContent = s.profileInfoBtn;
+    btSec.querySelector("#xl-bt-pair-lbl").textContent = s.devicesRow || s.pair;
+    btSec.querySelector("#xl-bt-pair-btn").textContent = s.openBtn || s.pairBtn;
+    const pairDesc = btSec.querySelector("#xl-bt-pair-desc");
+    if (allHosts.length > 0) {
+      const names = allHosts.slice(0, 3).map(h => h.name || h.address).join(", ");
+      const extra = allHosts.length > 3 ? " +" + (allHosts.length - 3) : "";
+      pairDesc.textContent = fmtStr(s.devicesPairedDesc || "{n} paired: {names}", { n: allHosts.length, names: names + extra });
+    } else {
+      pairDesc.textContent = s.devicesEmptyDesc || s.modalSub;
+    }
     btSec.querySelector("#xl-bt-cover-lbl").textContent = s.cover;
     btSec.querySelector("#xl-bt-cover-desc").textContent = s.coverDesc;
     btSec.querySelector("#xl-bt-aod-lbl").textContent = s.aod;
     btSec.querySelector("#xl-bt-aod-desc").textContent = s.aodDesc;
-    btSec.querySelector("#xl-bt-pair-lbl").textContent = s.pair;
-    btSec.querySelector("#xl-bt-pair-desc").textContent = fmtStr(s.pairDescFmt || s.pairDesc, { bt: btName });
-    btSec.querySelector("#xl-bt-pair-btn").textContent = s.pairBtn;
 
     btSec.querySelector("#xl-bt-main-sw").classList.toggle("on", on);
     btSec.querySelector("#xl-bt-cover-sw").classList.toggle("on", !!st.aod_game_cover);
@@ -4510,9 +4600,9 @@ BIGPICTURE_JS = r"""
 
     const mainDesc = btSec.querySelector("#xl-bt-main-desc");
     if (!on) mainDesc.textContent = s.mainDesc;
-    else if (st.state === "connected") mainDesc.textContent = s.connected + " · " + (st.host || "Windows") + " · " + (pmeta.name || "");
+    else if (st.state === "connected") mainDesc.textContent = s.connected + " · " + (st.host || "Bluetooth") + " · " + (pmeta.name || "");
     else if (st.state === "choose_host") mainDesc.textContent = s.chooseHost;
-    else if (st.state === "pairing") mainDesc.textContent = fmtStr(s.readyPairFmt || s.readyPair, { bt: btName });
+    else if (st.state === "pairing") mainDesc.textContent = fmtStr(s.readyPairFmt || s.readyPair, { bt: btName, preset: pmeta.name || btName });
     else if (st.state === "error") mainDesc.textContent = st.error || s.error;
     else mainDesc.textContent = s.connecting;
     tryMountBluetoothSettings();
@@ -4689,10 +4779,10 @@ BIGPICTURE_JS = r"""
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V28__;
+    delete window.__XBOX_LINK_BP_V31__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v28";
+  return "installed_bp_v31";
 })()
 """
 
@@ -5033,7 +5123,33 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 threading.Thread(target=fn, daemon=True).start()
                 self._reply(200, b"toggled")
             elif path == "/pair":
-                threading.Thread(target=mgr.start, kwargs={"pair": True}, daemon=True).start()
+                pid: str | None = None
+                xm: bool | None = None
+                if raw:
+                    try:
+                        d = json.loads(raw.decode())
+                        preset_id = str(d.get("preset", "")).strip()
+                        if preset_id in PAIR_PRESET_MAP:
+                            pdef = PAIR_PRESET_MAP[preset_id]
+                            pid = pdef["profile"]
+                            xm = bool(pdef["xbox_mouse"])
+                        else:
+                            raw_pid = str(d.get("profile", "")).strip()
+                            if raw_pid:
+                                if raw_pid not in PROFILE_MAP:
+                                    self._reply(400)
+                                    return
+                                pid = raw_pid
+                            if "xbox_mouse" in d:
+                                xm = bool(d.get("xbox_mouse"))
+                    except Exception:
+                        self._reply(400)
+                        return
+                threading.Thread(
+                    target=mgr.start_pair,
+                    kwargs={"profile_id": pid, "xbox_mouse": xm},
+                    daemon=True,
+                ).start()
                 self._reply(200, b"pairing")
             elif path == "/connect":
                 try:
@@ -5108,7 +5224,12 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
             elif path == "/option":
                 try:
                     d = json.loads(raw.decode())
-                    mgr.set_option(str(d.get("key", "")), bool(d.get("value")))
+                    key = str(d.get("key", ""))
+                    val = bool(d.get("value"))
+                    if key == "xbox_mouse":
+                        threading.Thread(target=mgr.set_option, args=(key, val), daemon=True).start()
+                    else:
+                        mgr.set_option(key, val)
                     self._reply(200, b"ok")
                 except Exception:
                     self._reply(400)

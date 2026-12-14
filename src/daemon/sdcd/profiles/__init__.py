@@ -18,5 +18,7 @@ def profile_list() -> list[dict]:
             for p in PROFILES.values()]
 
 
-def get_profile(profile_id: str) -> Profile:
+def get_profile(profile_id: str, xbox_mouse: bool = True) -> Profile:
+    if profile_id == "xbox_elite":
+        return Xbox(mouse_enabled=bool(xbox_mouse))
     return PROFILES.get(profile_id) or PROFILES[DEFAULT_PROFILE]

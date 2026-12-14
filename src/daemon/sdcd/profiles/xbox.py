@@ -18,8 +18,8 @@ from ..deck import DeckInput, haptic_pulse_cmd
 from .base import Battery, Encoder, Profile, hat_direction, stick_unit
 
 # Exact Microsoft Xbox One S Wireless (Windows mode, 045E:02FD) descriptor
-# followed by Top-Level Collection 2 (Report ID 0x05: standard HID Mouse + Scroll).
-DESCRIPTOR = bytes([
+# (pure Gamepad collection — required on Linux, Samsung TizenOS, Android TV).
+DESCRIPTOR_GAMEPAD = bytes([
     # --- Collection 1: Xbox Wireless Controller (Windows Mode) ---
     0x05, 0x01,        # Usage Page (Generic Desktop)
     0x09, 0x05,        # Usage (Game Pad)
@@ -89,7 +89,12 @@ DESCRIPTOR = bytes([
     # Report ID 0x04: Battery Strength
     0x85, 0x04, 0x05, 0x06, 0x09, 0x20, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
     0xC0,              # End Collection (Game Pad)
+])
 
+# Optional Top-Level Collection 2 (Report ID 0x05: standard HID Mouse + Scroll).
+# Windows splits this into a separate child PDO; Linux/Tizen/Android merge it with
+# Collection 1 into a single evdev node unless omitted via xbox_mouse=False.
+DESCRIPTOR_MOUSE = bytes([
     # --- Collection 2: Plug-and-Play HID Mouse + Scroll (Both Steam Deck Trackpads) ---
     0x05, 0x01,        # Usage Page (Generic Desktop)
     0x09, 0x02,        # Usage (Mouse)
@@ -128,6 +133,8 @@ DESCRIPTOR = bytes([
     0xC0,              # End Collection (Mouse)
 ])
 
+DESCRIPTOR = DESCRIPTOR_GAMEPAD + DESCRIPTOR_MOUSE
+
 
 def _axis(v: float) -> int:
     return max(0, min(0xFFFF, round(32768 + v * 32767)))
@@ -138,7 +145,8 @@ def _clamp_i8(v: int) -> int:
 
 
 class XboxEncoder(Encoder):
-    def __init__(self):
+    def __init__(self, mouse_enabled: bool = True):
+        self.mouse_enabled = bool(mouse_enabled)
         self.prev_guide = False
         # Right trackpad -> Mouse cursor
         self.r_was_touch = False
@@ -156,6 +164,15 @@ class XboxEncoder(Encoder):
         # Mouse button state
         self.prev_mouse_btns = 0
         self.last_mouse_send = 0.0
+
+    def set_options(self, options: dict):
+        if "xbox_mouse" in options:
+            self.mouse_enabled = bool(options["xbox_mouse"])
+            if not self.mouse_enabled:
+                self.r_was_touch = False
+                self.l_was_touch = False
+                self.r_acc_x = self.r_acc_y = 0.0
+                self.l_acc_v = self.l_acc_h = 0.0
 
     def encode(self, d: DeckInput | None, battery: Battery) -> bytes:
         r = bytearray(16)
@@ -195,6 +212,13 @@ class XboxEncoder(Encoder):
         if d.steam != self.prev_guide:
             self.prev_guide = d.steam
             link.send_extra(bytes([0x02, 0x01 if d.steam else 0x00]))
+
+        # When mouse mode is disabled, release any held click once and skip Report 0x05
+        if not self.mouse_enabled:
+            if self.prev_mouse_btns:
+                self.prev_mouse_btns = 0
+                link.send_extra(struct.pack("<BBbbbb", 0x05, 0, 0, 0, 0, 0))
+            return
 
         # 2) Mouse buttons: Right trackpad click = Left click, Left trackpad click = Right click
         mouse_btns = (0x01 if d.rpad_click else 0) | (0x02 if d.lpad_click else 0)
@@ -283,8 +307,13 @@ class Xbox(Profile):
     # and 20 Hz idle keepalive so the BT radio stays hot/active while cutting idle TX by ~75%.
     report_interval = 0.05
 
+    def __init__(self, mouse_enabled: bool = True):
+        self.mouse_enabled = bool(mouse_enabled)
+        self.descriptor = DESCRIPTOR if self.mouse_enabled else DESCRIPTOR_GAMEPAD
+        self.use_dsu = self.mouse_enabled
+
     def new_encoder(self) -> Encoder:
-        return XboxEncoder()
+        return XboxEncoder(mouse_enabled=self.mouse_enabled)
 
     def parse_rumble(self, msg: bytes) -> tuple[int, int, float | None] | None:
         # a2 03 <enable> <lt> <rt> <strong> <weak> [<duration> [<delay> [<loop>]]]

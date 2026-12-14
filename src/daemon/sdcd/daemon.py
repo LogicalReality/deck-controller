@@ -50,7 +50,7 @@ BRIGHTNESS_TICK_S = 0.14
 BRIGHTNESS_STEP_PCT = 5
 BATTERY = "/sys/class/power_supply/BAT1"
 BT_ADDRESS = "/sys/class/bluetooth/hci0/address"
-RUNTIME_OPTIONS = ("screen_off", "pad_haptics", "qam_to_host", "keep_awake", "switch_deck_layout")
+RUNTIME_OPTIONS = ("screen_off", "xbox_mouse", "pad_haptics", "qam_to_host", "keep_awake", "switch_deck_layout")
 USB_POLL = 0.5  # seconds between checks for a computer on the USB cable
 
 
@@ -71,13 +71,21 @@ class Hosts:
         addr = (address or "").upper()
         return next((h for h in self.items if h["address"].upper() == addr), None)
 
-    def remember(self, address: str, name: str, profile: str):
-        self.items = ([{"address": address, "name": name, "profile": profile}]
-                      + [h for h in self.items if h["address"] != address])
+    def remember(self, address: str, name: str, profile: str, xbox_mouse: bool | None = None):
+        addr_up = (address or "").strip().upper()
+        entry: dict = {"address": addr_up, "name": name, "profile": profile}
+        if profile == "xbox_elite":
+            if xbox_mouse is not None:
+                entry["xbox_mouse"] = bool(xbox_mouse)
+            else:
+                prev = self.get(addr_up)
+                entry["xbox_mouse"] = bool(prev.get("xbox_mouse", True)) if prev else True
+        self.items = ([entry] + [h for h in self.items if h["address"].upper() != addr_up])
         self._save()
 
     def forget(self, address: str):
-        self.items = [h for h in self.items if h["address"] != address]
+        addr_up = (address or "").strip().upper()
+        self.items = [h for h in self.items if h["address"].upper() != addr_up]
         self._save()
 
     def _save(self):
@@ -108,12 +116,12 @@ def bt_address_bytes() -> bytes:
 
 class Daemon:
     def __init__(self, settings_dir: str, options: dict):
-        self.options = {"screen_off": True, "pad_haptics": True, "qam_to_host": False,
+        self.options = {"screen_off": True, "xbox_mouse": True, "pad_haptics": True, "qam_to_host": False,
                         "keep_awake": True, "switch_deck_layout": False,
                         "profile": DEFAULT_PROFILE, "connection": "bluetooth",
                         **options}
         self.usb = self.options["connection"] == "usb"
-        self.profile = get_profile(self.options["profile"])
+        self.profile = get_profile(self.options["profile"], xbox_mouse=bool(self.options.get("xbox_mouse", True)))
         if self.usb and not self.profile.usb_descriptor:
             log.warning("%s has no wired mode; using %s", self.profile.id, DEFAULT_PROFILE)
             self.profile = get_profile(DEFAULT_PROFILE)
@@ -244,12 +252,16 @@ class Daemon:
             self.emit(type="error", message=f"{host['name']} was paired as a different controller "
                                             "type. Switch the type, or pair it again.")
             return
+        if self.adapter and not self.adapter.is_paired(host["address"]):
+            log.warning("host %s (%s) is no longer paired in BlueZ", host["name"], host["address"])
+            self.emit(type="error", message=f"{host['name']} is no longer paired — please pair it again.")
+            return
         self.target = host["address"]
         self.auto_reconnect = True
         if self.adapter and self.adapter.pairing_open():
             GLib.idle_add(self.adapter.close_pairing)
         link = self.link
-        if link and link.address != self.target:
+        if link and link.address.upper() != self.target.upper():
             link.close()  # switching hosts; the session ends and we reconnect to the new one
         self.reconnect_now.set()
         self.emit_state()
@@ -428,7 +440,8 @@ class Daemon:
             return
         name = self.adapter.device_name(address) if self.adapter else address
         log.info("newly paired host %s (%s) — waiting for host HID setup", name, address)
-        self.hosts.remember(address, name, self.profile.id)
+        xm = bool(self.options.get("xbox_mouse", True)) if self.profile.id == "xbox_elite" else None
+        self.hosts.remember(address, name, self.profile.id, xbox_mouse=xm)
         self.target = address
         self.auto_reconnect = True
         self.emit_state()
@@ -476,12 +489,24 @@ class Daemon:
                 ctrl.close()
                 intr.close()
                 continue
-            # When >1 connectable hosts are paired and pairing is closed, never let an
-            # unsolicited host hijack the link before the user picks which PC to use.
-            if not self.adapter.pairing_open() and len(self._connectable_hosts()) > 1:
-                if self.target is None or address.upper() != self.target.upper():
+            if not self.adapter.pairing_open():
+                # Never allow a device paired under a DIFFERENT profile (e.g. TV paired as DualSense
+                # while Deck is booting as Xbox for a PC) to hijack the link or corrupt hosts.json.
+                existing = self.hosts.get(address)
+                if existing is not None and existing.get("profile") != self.profile.id:
+                    log.info("rejecting cross-profile connection from %s (paired as %s, active is %s)",
+                             address, existing.get("profile"), self.profile.id)
+                    ctrl.close()
+                    intr.close()
+                    continue
+                if self.target is not None and address.upper() != self.target.upper():
                     log.info("ignoring unsolicited connection from %s (waiting for target %s)",
                              address, self.target)
+                    ctrl.close()
+                    intr.close()
+                    continue
+                if self.target is None and len(self._connectable_hosts()) > 1:
+                    log.info("ignoring unsolicited connection from %s (waiting for user selection)", address)
                     ctrl.close()
                     intr.close()
                     continue
@@ -573,7 +598,8 @@ class Daemon:
             name = "your computer (USB)"
         else:
             name = self.adapter.device_name(link.address)
-            self.hosts.remember(link.address, name, self.profile.id)
+            xm = bool(self.options.get("xbox_mouse", True)) if self.profile.id == "xbox_elite" else None
+            self.hosts.remember(link.address, name, self.profile.id, xbox_mouse=xm)
             self.target = link.address
             self.auto_reconnect = True
             GLib.idle_add(self.adapter.close_pairing)
@@ -589,15 +615,17 @@ class Daemon:
             self.screen_off = self.options["screen_off"]
             self.stream_view = "stream" if self.screen_off else "off"
             self.emit_state()
-            if not self.profile.native_gyro:
+            if self.profile.use_dsu:
                 mac = (self.adapter.mac_bytes if (self.adapter and len(self.adapter.mac_bytes) == 6)
                        else bt_address_bytes())
                 dsu = DsuServer(mac=mac, battery=self.battery)
                 dsu.set_battery(self.battery)
                 dsu.start()
                 self.dsu = dsu
+            elif self.profile.native_gyro:
+                log.info("Skipping DSU server: profile %s sends native gyro+accel over Bluetooth", self.profile.id)
             else:
-                log.info("Skipping DSU server: profile %s sends native gyro over Bluetooth", self.profile.id)
+                log.info("Skipping DSU server: pure gamepad mode (%s)", self.profile.id)
             self.keepalive.set_active(True)
             threading.Thread(target=self._read_deck, args=(link, deck, latest), daemon=True,
                              name="deck-reader").start()
