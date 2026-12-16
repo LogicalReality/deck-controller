@@ -128,6 +128,8 @@ class Daemon:
         self.auto_reconnect = False
         self.target: str | None = None
         self.stats_since = time.monotonic()
+        self.sleep_inhibit_fd: int | None = None
+        self._sleep_signal_match = None
 
     def _connectable_hosts(self) -> list[dict]:
         """Paired hosts compatible with the active profile and still paired in BlueZ."""
@@ -236,10 +238,58 @@ class Daemon:
 
     # ---- lifecycle -------------------------------------------------------
 
+    def _setup_sleep_watch(self):
+        """Hold a logind sleep delay lock so controller mode exits cleanly before suspend."""
+        try:
+            bus = dbus.SystemBus()
+            login1 = dbus.Interface(
+                bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1"),
+                "org.freedesktop.login1.Manager",
+            )
+            fd = login1.Inhibit(
+                "sleep",
+                "Deck controller",
+                "Restore Steam Deck controls and Bluetooth before sleep",
+                "delay",
+            )
+            self.sleep_inhibit_fd = fd.take() if hasattr(fd, "take") else int(fd)
+            self._sleep_signal_match = bus.add_signal_receiver(
+                self._on_prepare_for_sleep,
+                signal_name="PrepareForSleep",
+                dbus_interface="org.freedesktop.login1.Manager",
+                bus_name="org.freedesktop.login1",
+                path="/org/freedesktop/login1",
+            )
+            log.info("acquired logind sleep delay inhibitor (fd=%d)", self.sleep_inhibit_fd)
+        except Exception as e:
+            log.warning("could not set up logind sleep watch: %s", e)
+
+    def _on_prepare_for_sleep(self, sleeping: bool):
+        if sleeping:
+            log.info("system entering sleep — stopping controller mode cleanly")
+            self.stop("system sleep")
+
+    def release_sleep_inhibit(self):
+        """Release the logind sleep delay lock so the system can finish suspending."""
+        if self._sleep_signal_match is not None:
+            try:
+                self._sleep_signal_match.remove()
+            except Exception:
+                pass
+            self._sleep_signal_match = None
+        fd = self.sleep_inhibit_fd
+        self.sleep_inhibit_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     def run(self):
         dbus.mainloop.glib.threads_init()
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         signal.signal(signal.SIGTERM, lambda *_: self.stop("terminated"))
+        self._setup_sleep_watch()
         self.emit(type="state", state="starting", host="", target=None, hosts=self.hosts.items,
                   screen_off=False, options=self.options)
         try:
@@ -296,7 +346,7 @@ class Daemon:
                 log.exception("removing the USB gadget failed")
             return
         try:
-            bluez.restore_stock()
+            bluez.restore_stock(settle=0.4 if self.stop_reason == "system sleep" else 2.0)
         except Exception:
             log.exception("restoring bluetoothd failed")
 

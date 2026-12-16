@@ -174,11 +174,11 @@ def disconnect_all(settle: float = 2.0):
         time.sleep(settle)
 
 
-def restore_stock():
+def restore_stock(settle: float = 2.0):
     """Undo enter_gamepad_mode(). Safe to call when not active."""
     if gamepad_mode_active():
         try:
-            disconnect_all()
+            disconnect_all(settle=settle)
         except dbus.DBusException:
             pass
         os.remove(DROPIN)

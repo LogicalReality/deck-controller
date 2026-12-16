@@ -326,8 +326,10 @@ class XboxLinkManager:
         if self.inhibit_proc and self.inhibit_proc.poll() is None:
             return
         try:
+            # Block idle auto-sleep only; sdcd holds a logind sleep delay lock so manual
+            # Power/Sleep cleanly exits controller mode instead of hanging Steam's sleep animation.
             self.inhibit_proc = subprocess.Popen(
-                ["systemd-inhibit", "--what=idle:sleep", "--who=Deck controller",
+                ["systemd-inhibit", "--what=idle", "--who=Deck controller",
                  "--why=Steam Deck Bluetooth Xbox controller", "sleep", "infinity"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -641,7 +643,7 @@ class XboxLinkManager:
                 self._notify()
             elif kind == "stopping":
                 reason = ev.get("reason", "")
-                if reason == "stopped from the Deck":
+                if reason in ("stopped from the Deck", "system sleep"):
                     with self.lock:
                         if self.proc is proc:
                             self._cancel_dim_timer()
@@ -658,7 +660,7 @@ class XboxLinkManager:
                     return
             elif kind == "stopped":
                 reason = ev.get("reason", "")
-                if reason == "stopped from the Deck":
+                if reason in ("stopped from the Deck", "system sleep"):
                     with self.lock:
                         if self.proc is proc:
                             self._cancel_dim_timer()
@@ -684,9 +686,11 @@ class XboxLinkManager:
         if diag is not None:
             diag["stderr_done"].wait(timeout=2)
             sudo_denied = diag["sudo_denied"]
+        cleared = False
         with self.lock:
             if self.proc is proc:
                 self.proc = None
+                cleared = True
                 if self.enabled and rc != 0 and sudo_denied:
                     # The passwordless sudoers rule is gone (a SteamOS update drops
                     # /etc changes it doesn't keep): say so instead of silently
@@ -699,6 +703,7 @@ class XboxLinkManager:
                 self.screen_off = False
         if sudo_denied:
             log("sdcd could not start: passwordless sudo rule missing. Re-run install.sh.")
+        if cleared:
             self._stop_inhibit()
         self.backlight.restore()
         self._notify()
