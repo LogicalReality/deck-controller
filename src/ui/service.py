@@ -12,6 +12,7 @@ Runs quietly as a systemd --user service on SteamOS:
 import base64
 import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 import re
@@ -38,6 +39,11 @@ COVER_META_PATH = "/tmp/deck-controller-cover.json"
 DROPIN_FILE = "/run/systemd/system/bluetooth.service.d/sd-controller.conf"
 MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 HTTP_PORT = 17892
+# The only routes other machines on the network may call: the ones the Windows cover sync
+# app uses (windows/DeckControllerCoverSync.pyw). Everything else (state, pairing,
+# connecting, forgetting devices, Controller mode on/off) answers only to the Deck itself,
+# so nobody else on the same Wi-Fi can drive it.
+NETWORK_ROUTES = {("GET", "/ping"), ("POST", "/game"), ("DELETE", "/game"), ("POST", "/clear")}
 CEF_JSON_URL = "http://127.0.0.1:8080/json"
 
 WPCTL_GUARD_SECONDS = 45
@@ -2737,10 +2743,26 @@ class CefBridge:
         self.push_ev.set()
 
 
+def is_loopback(host: str) -> bool:
+    """True for 127.0.0.0/8, ::1 and their IPv4-mapped forms (::ffff:127.0.0.1)."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(addr, "ipv4_mapped", None) or addr).is_loopback
+
+
 def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
+
+        def _allowed(self, method: str, path: str) -> bool:
+            """Let the Deck call every route and the network only NETWORK_ROUTES; 403 the rest."""
+            if (method, path) in NETWORK_ROUTES or is_loopback(self.client_address[0]):
+                return True
+            self._reply(403)
+            return False
 
         def _reply(self, code: int, body: bytes = b"", ctype: str = "text/plain"):
             self.send_response(code)
@@ -2756,10 +2778,13 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 self.wfile.write(body)
 
         def do_OPTIONS(self):
-            self._reply(204)
+            if self._allowed("OPTIONS", self.path.split("?", 1)[0]):
+                self._reply(204)
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
+            if not self._allowed("GET", path):
+                return
             if path == "/ping":
                 self._reply(200, b"ok")
             elif path == "/state":
@@ -2778,6 +2803,8 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
+            if not self._allowed("POST", path):
+                return
             length = int(self.headers.get("Content-Length", "0"))
             if length > 8 * 1024 * 1024:
                 self._reply(400)
@@ -2854,7 +2881,10 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 self._reply(404)
 
         def do_DELETE(self):
-            if self.path.split("?", 1)[0] == "/game":
+            path = self.path.split("?", 1)[0]
+            if not self._allowed("DELETE", path):
+                return
+            if path == "/game":
                 mgr.set_cover("", None)
                 self._reply(200, b"cleared")
             else:
