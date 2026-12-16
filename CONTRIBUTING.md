@@ -59,7 +59,8 @@ Every issue gets one **type** label and one or more **area** labels.
 | `area: dimmed-screen` | Dimmed screen, battery ring, game covers, power saving |
 | `area: windows` | The Windows side and the cover sync app |
 | `area: installer` | Install, uninstall, surviving SteamOS updates |
-| `area: host-support` | Hosts other than Windows (Linux, macOS, Android, consoles) |
+| `area: second-screen` | Using the Deck's screen and touchscreen while in Controller mode |
+| `area: platform-support` | Hosts other than Windows, and Deck operating systems other than SteamOS |
 
 `good first issue` and `help wanted` mark good places to start.
 

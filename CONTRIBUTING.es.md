@@ -59,7 +59,8 @@ Cada issue lleva una etiqueta de **tipo** y una o más de **área**.
 | `area: dimmed-screen` | Pantalla atenuada, anillo de batería, portadas, ahorro de energía |
 | `area: windows` | El lado de Windows y la app de portadas |
 | `area: installer` | Instalación, desinstalación, sobrevivir a las actualizaciones de SteamOS |
-| `area: host-support` | Equipos distintos de Windows (Linux, macOS, Android, consolas) |
+| `area: second-screen` | Usar la pantalla y la pantalla táctil del Deck en Modo control |
+| `area: platform-support` | Equipos distintos de Windows, y sistemas operativos del Deck distintos de SteamOS |
 
 `good first issue` y `help wanted` marcan buenos lugares para empezar.
 
