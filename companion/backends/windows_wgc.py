@@ -26,7 +26,7 @@ TARGET_HEIGHT = 720
 
 
 class _LatestFrameBox:
-    """Single-slot drop-oldest mailbox decoupling WGC capture from JPEG/H.264 encoding."""
+    """Single-slot drop-oldest mailbox decoupling WGC capture from H.264 encoding."""
 
     def __init__(self):
         self._cond = threading.Condition()
@@ -236,13 +236,11 @@ class WindowsWgcBackend(GamePadBackend):
     def run_capture(
         self,
         target: WindowTarget,
-        on_frame: Callable[[object], None],
+        on_frame: Callable[[tuple[bool, bytes]], None],
         stop_event: threading.Event,
         fps: int = 60,
-        quality: int = 85,
         width: int = TARGET_WIDTH,
         height: int = TARGET_HEIGHT,
-        codec: str = "mjpeg",
         bitrate_kbps: int = 6000,
         encoder_name: str | None = None,
         on_init_segment: Callable[[bytes, str], None] | None = None,
@@ -253,29 +251,24 @@ class WindowsWgcBackend(GamePadBackend):
         has_mse_clients: Callable[[], bool] | None = None,
     ) -> None:
         import cv2
+        from video_encoder import H264Fmp4Encoder
 
         hwnd = target.handle
-        use_h264 = (codec == "h264")
         target_w = max(320, int(width))
         target_h = max(180, int(height))
-        h264_enc = None
-        if use_h264:
-            from video_encoder import H264Fmp4Encoder
-
-            h264_enc = H264Fmp4Encoder(
-                width=target_w,
-                height=target_h,
-                fps=fps,
-                bitrate_kbps=bitrate_kbps,
-                preferred_encoder=encoder_name,
-            )
-            target_w = h264_enc.width
-            target_h = h264_enc.height
-            print(f"[OK] H.264 encoder active: {h264_enc.encoder_name} ({h264_enc.encoder_label})")
+        h264_enc = H264Fmp4Encoder(
+            width=target_w,
+            height=target_h,
+            fps=fps,
+            bitrate_kbps=bitrate_kbps,
+            preferred_encoder=encoder_name,
+        )
+        target_w = h264_enc.width
+        target_h = h264_enc.height
+        print(f"[OK] H.264 encoder active: {h264_enc.encoder_name} ({h264_enc.encoder_label})")
 
         min_interval = 1.0 / float(max(1, min(120, fps)))
         capture_gate = min_interval * 0.55  # absorb WGC 60 Hz jitter without dropping frames
-        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(10, min(100, int(quality)))]
 
         capture = self._create_capture(target)
         closed_event = threading.Event()
@@ -347,51 +340,34 @@ class WindowsWgcBackend(GamePadBackend):
                     was_idle = False
                     if img is None and latest_raw is not None:
                         img = latest_raw
-                    if use_h264:
-                        want_kf = True
+                    want_kf = True
 
                 if img is None:
-                    if use_h264:
-                        if last_resized is None and latest_raw is not None:
-                            img = latest_raw
-                        elif last_resized is not None and (want_kf or (now - last_emitted_ts) >= 0.15):
-                            if want_kf and keyframe_event is not None:
-                                keyframe_event.clear()
-                            _emit_h264(last_resized, want_kf, now)
-                            last_emitted_ts = now
-                            continue
-                        else:
-                            continue
+                    if last_resized is None and latest_raw is not None:
+                        img = latest_raw
+                    elif last_resized is not None and (want_kf or (now - last_emitted_ts) >= 0.15):
+                        if want_kf and keyframe_event is not None:
+                            keyframe_event.clear()
+                        _emit_h264(last_resized, want_kf, now)
+                        last_emitted_ts = now
+                        continue
                     else:
-                        if latest_raw is not None and prev_sig is None:
-                            img = latest_raw
-                        else:
-                            continue
+                        continue
 
                 sig = img[::16, ::16].tobytes()
-                if use_h264:
-                    if sig == prev_sig and not want_kf and (now - last_emitted_ts) < 0.15:
-                        continue
-                else:
-                    if sig == prev_sig:
-                        continue
+                if sig == prev_sig and not want_kf and (now - last_emitted_ts) < 0.15:
+                    continue
                 prev_sig = sig
 
                 ih, iw = img.shape[0], img.shape[1]
                 if iw != target_w or ih != target_h:
                     img = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
-                if use_h264:
-                    last_resized = img
-                    if want_kf and keyframe_event is not None:
-                        keyframe_event.clear()
-                    _emit_h264(img, want_kf, now)
-                    last_emitted_ts = now
-                else:
-                    ok, encoded = cv2.imencode(".jpg", img, encode_params)
-                    if ok:
-                        on_frame(encoded.tobytes())
-                        last_emitted_ts = now
+                last_resized = img
+                if want_kf and keyframe_event is not None:
+                    keyframe_event.clear()
+                _emit_h264(img, want_kf, now)
+                last_emitted_ts = now
 
         @capture.event
         def on_frame_arrived(frame, capture_control):

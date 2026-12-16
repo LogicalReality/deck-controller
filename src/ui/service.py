@@ -550,7 +550,6 @@ class XboxLinkManager:
         self.dim_timer: threading.Timer | None = None
         self.on_change_cb = None
         self.gamepad_active = False
-        self.gamepad_codec = "mjpeg"
         self.gamepad_stream_url = ""
         self.gamepad_touch_host = ""
         self.gamepad_touch_port = 17894
@@ -711,7 +710,7 @@ class XboxLinkManager:
                 "game_cover_ver": self.game_cover_ver,
                 "game_accent": self.game_accent,
                 "gamepad_active": self.gamepad_active,
-                "gamepad_codec": self.gamepad_codec,
+                "gamepad_codec": "h264",
                 "gamepad_audio": self.audio_rx.running,
                 "gamepad_audio_port": GAMEPAD_AUDIO_PORT,
                 "gamepad_stream_ver": self.gamepad_stream_ver,
@@ -1114,13 +1113,11 @@ class XboxLinkManager:
         stream_url: str,
         touch_host: str,
         touch_port: int = 17894,
-        codec: str = "mjpeg",
         audio: bool = False,
         audio_rate: int = 48000,
         audio_channels: int = 2,
     ):
         changed = False
-        norm_codec = "h264" if str(codec).strip().lower() == "h264" else "mjpeg"
         norm_audio = bool(audio)
         norm_rate = max(8000, min(48000, int(audio_rate or 48000)))
         norm_ch = 1 if int(audio_channels or 2) == 1 else 2
@@ -1128,21 +1125,19 @@ class XboxLinkManager:
             self.gamepad_last_seen = time.monotonic()
             was_active = self.gamepad_active
             url_changed = stream_url != self.gamepad_stream_url
-            codec_changed = norm_codec != self.gamepad_codec
             audio_changed = (
                 norm_audio != self.gamepad_audio_requested
                 or norm_rate != self.gamepad_audio_rate
                 or norm_ch != self.gamepad_audio_channels
             )
             self.gamepad_active = True
-            self.gamepad_codec = norm_codec
             self.gamepad_stream_url = stream_url
             self.gamepad_touch_host = touch_host
             self.gamepad_touch_port = int(touch_port)
             self.gamepad_audio_requested = norm_audio
             self.gamepad_audio_rate = norm_rate
             self.gamepad_audio_channels = norm_ch
-            if not was_active or url_changed or codec_changed:
+            if not was_active or url_changed:
                 changed = True
                 self.gamepad_stream_ver += 1
                 self.stream_view = "stream"
@@ -1158,7 +1153,7 @@ class XboxLinkManager:
         if changed or audio_changed:
             self._notify()
             audio_info = f", audio=UDP:{GAMEPAD_AUDIO_PORT} {norm_rate}Hz/{norm_ch}ch" if norm_audio else ""
-            log(f"GamePad stream active ({norm_codec}): {stream_url} (touch -> {touch_host}:{touch_port}{audio_info})")
+            log(f"GamePad stream active (h264): {stream_url} (touch -> {touch_host}:{touch_port}{audio_info})")
 
     def clear_gamepad_stream(self):
         changed = False
@@ -1167,7 +1162,6 @@ class XboxLinkManager:
                 changed = True
                 self.gamepad_active = False
                 self.stream_view = "stream"
-                self.gamepad_codec = "mjpeg"
                 self.gamepad_stream_url = ""
                 self.gamepad_touch_host = ""
                 self.gamepad_audio_requested = False
@@ -1481,7 +1475,6 @@ class XboxLinkManager:
                             self.error = ""
                             if reason == "system sleep":
                                 self.gamepad_active = False
-                                self.gamepad_codec = "mjpeg"
                                 self.gamepad_stream_url = ""
                                 self.gamepad_touch_host = ""
                                 self.gamepad_audio_requested = False
@@ -1507,7 +1500,6 @@ class XboxLinkManager:
                             self.error = ""
                             if reason == "system sleep":
                                 self.gamepad_active = False
-                                self.gamepad_codec = "mjpeg"
                                 self.gamepad_stream_url = ""
                                 self.gamepad_touch_host = ""
                                 self.gamepad_last_seen = 0.0
@@ -2362,7 +2354,7 @@ BIGPICTURE_JS = r"""
       user-select: none;
     }
     #xl-gp-overlay-v16.visible { display: flex; }
-    #xl-gp-video-v16, #xl-gp-h264-v18, #xl-gp-canvas-v21 {
+    #xl-gp-h264-v18, #xl-gp-canvas-v21 {
       width: 100%;
       height: 100%;
       object-fit: contain;
@@ -3104,7 +3096,6 @@ BIGPICTURE_JS = r"""
   const gpOverlay = document.createElement("div");
   gpOverlay.id = "xl-gp-overlay-v16";
   gpOverlay.innerHTML = `
-    <img id="xl-gp-video-v16" style="width:100%;height:100%;object-fit:contain;" draggable="false" alt="" />
     <canvas id="xl-gp-canvas-v21" style="width:100%;height:100%;object-fit:contain;display:none;"></canvas>
     <video id="xl-gp-h264-v18" autoplay muted playsinline style="width:100%;height:100%;object-fit:contain;display:none;"></video>
   `;
@@ -3118,14 +3109,12 @@ BIGPICTURE_JS = r"""
     <div id="xl-gp-osd-track-v17"><div id="xl-gp-osd-fill-v17"></div></div>
     <span id="xl-gp-osd-txt-v17">50%</span>
   `;
-  const gpImg = gpOverlay.querySelector("#xl-gp-video-v16");
   const gpCanvas = gpOverlay.querySelector("#xl-gp-canvas-v21");
   const gpVideo = gpOverlay.querySelector("#xl-gp-h264-v18");
   const gpOsdFill = gpOsd.querySelector("#xl-gp-osd-fill-v17");
   const gpOsdTxt = gpOsd.querySelector("#xl-gp-osd-txt-v17");
   let gpVisible = false;
   let gpLoadedVer = -1;
-  let gpActiveCodec = "mjpeg";
   let gpH264Mode = "none";
   let gpWebCodecsFailed = false;
   let gpRetryTimer = null;
@@ -3181,7 +3170,7 @@ BIGPICTURE_JS = r"""
     gpRetryTimer = setTimeout(() => {
       gpRetryTimer = null;
       if (!gpVisible) return;
-      loadGpStream(Number(curState.gamepad_stream_ver || 0), curState.gamepad_codec || "mjpeg");
+      loadGpStream(Number(curState.gamepad_stream_ver || 0));
     }, 1000);
   }
 
@@ -3326,7 +3315,6 @@ BIGPICTURE_JS = r"""
       }
 
       gpVideo.style.display = "none";
-      gpImg.style.display = "none";
       gpCanvas.style.display = "block";
       if (gpCanvas.width !== initW || gpCanvas.height !== initH) {
         gpCanvas.width = initW;
@@ -3495,7 +3483,6 @@ BIGPICTURE_JS = r"""
     const ctrl = new AbortController();
     gpMseAbort = ctrl;
     gpCanvas.style.display = "none";
-    gpImg.style.display = "none";
     gpVideo.style.display = "block";
     gpH264Mode = "mse";
     const url = API + "/gamepad/stream.mp4?v=" + encodeURIComponent(String(ver)) + "&t=" + Date.now();
@@ -3680,46 +3667,22 @@ BIGPICTURE_JS = r"""
     });
   }
 
-  function loadGpStream(ver, codec) {
+  function loadGpStream(ver) {
     if (gpRetryTimer) {
       clearTimeout(gpRetryTimer);
       gpRetryTimer = null;
     }
     if (gpLoadedVer !== ver) gpWebCodecsFailed = false;
     gpLoadedVer = ver;
-    gpActiveCodec = (codec === "h264") ? "h264" : "mjpeg";
-    if (gpActiveCodec === "h264") {
-      gpImg.src = "";
-      gpImg.removeAttribute("src");
-      gpImg.style.display = "none";
-      startGpWebCodecs(ver);
-    } else {
-      stopGpH264();
-      gpCanvas.style.display = "none";
-      gpVideo.style.display = "none";
-      gpImg.style.display = "block";
-      window.__xlGpStats = { mode: "mjpeg", codec: "mjpeg", frames: 0, queue: 0 };
-      gpImg.src = API + "/gamepad/stream.mjpg?v=" + encodeURIComponent(String(ver)) + "&t=" + Date.now();
-    }
+    startGpWebCodecs(ver);
   }
 
-  gpImg.onerror = () => {
-    if (!gpVisible || gpActiveCodec !== "mjpeg") return;
-    scheduleGpRetry();
-  };
-
   function computeGpNormCoords(e) {
-    const mediaEl = (gpActiveCodec === "h264")
-      ? ((gpH264Mode === "webcodecs") ? gpCanvas : gpVideo)
-      : gpImg;
+    const mediaEl = (gpH264Mode === "webcodecs") ? gpCanvas : gpVideo;
     const rect = mediaEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const nw = (gpActiveCodec === "h264")
-      ? ((gpH264Mode === "webcodecs") ? (gpCanvas.width || 1280) : (gpVideo.videoWidth || 1280))
-      : (gpImg.naturalWidth || 1280);
-    const nh = (gpActiveCodec === "h264")
-      ? ((gpH264Mode === "webcodecs") ? (gpCanvas.height || 720) : (gpVideo.videoHeight || 720))
-      : (gpImg.naturalHeight || 720);
+    const nw = (gpH264Mode === "webcodecs") ? (gpCanvas.width || 1280) : (gpVideo.videoWidth || 1280);
+    const nh = (gpH264Mode === "webcodecs") ? (gpCanvas.height || 720) : (gpVideo.videoHeight || 720);
     if (nw <= 0 || nh <= 0) return null;
     const elemAspect = rect.width / rect.height;
     const imgAspect = nw / nh;
@@ -4681,10 +4644,9 @@ BIGPICTURE_JS = r"""
       }
       gpOverlay.classList.add("visible");
       const ver = Number(st.gamepad_stream_ver || 0);
-      const codec = st.gamepad_codec || "mjpeg";
-      if (!gpVisible || gpLoadedVer !== ver || gpActiveCodec !== codec) {
+      if (!gpVisible || gpLoadedVer !== ver) {
         gpVisible = true;
-        loadGpStream(ver, codec);
+        loadGpStream(ver);
       }
     } else {
       if (gpActivePointerId !== null) {
@@ -4693,7 +4655,7 @@ BIGPICTURE_JS = r"""
         gpLastCoords = null;
         if (pt) sendGpTouch("up", pt);
       }
-      if (gpVisible || gpLoadedVer !== -1 || gpImg.getAttribute("src") || gpMseAbort || gpDecoder) {
+      if (gpVisible || gpLoadedVer !== -1 || gpMseAbort || gpDecoder) {
         gpVisible = false;
         gpLoadedVer = -1;
         gpWebCodecsFailed = false;
@@ -4704,8 +4666,6 @@ BIGPICTURE_JS = r"""
         stopGpH264();
         gpCanvas.style.display = "none";
         gpVideo.style.display = "none";
-        gpImg.src = "";
-        gpImg.removeAttribute("src");
         gpOverlay.classList.remove("visible");
       }
       if (!on) {
@@ -4815,7 +4775,6 @@ BIGPICTURE_JS = r"""
       gpOsdTimer = null;
     }
     stopGpH264();
-    gpImg.src = "";
     gpOsd.remove();
     gpOverlay.remove();
     modalBackdrop.remove();
@@ -4998,12 +4957,10 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
             port = parsed.port or 80
             if req_path == "/gamepad/stream.h264":
                 target_path = "/stream.h264"
-            elif req_path == "/gamepad/stream.mp4":
-                target_path = "/stream.mp4"
+                default_ctype = "application/octet-stream"
             else:
-                target_path = parsed.path or "/"
-                if parsed.query:
-                    target_path += "?" + parsed.query
+                target_path = "/stream.mp4"
+                default_ctype = "video/mp4"
 
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -5031,13 +4988,6 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                     self._reply(502)
                     return
 
-                clean_target = target_path.split("?", 1)[0]
-                if clean_target.endswith(".h264"):
-                    default_ctype = "application/octet-stream"
-                elif clean_target.endswith(".mp4"):
-                    default_ctype = "video/mp4"
-                else:
-                    default_ctype = "multipart/x-mixed-replace; boundary=frame"
                 ctype = resp.getheader("Content-Type") or default_ctype
                 vcodec = resp.getheader("X-Video-Codec")
                 vwidth = resp.getheader("X-Video-Width")
@@ -5100,7 +5050,7 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                 self._reply(200, b"ok")
             elif path == "/state":
                 self._reply(200, json.dumps(mgr.snapshot()).encode(), "application/json")
-            elif path in ("/gamepad/stream.mjpg", "/gamepad/stream.mp4", "/gamepad/stream.h264"):
+            elif path in ("/gamepad/stream.mp4", "/gamepad/stream.h264"):
                 self._proxy_gamepad_stream(path)
             elif path == "/cover.jpg":
                 if os.path.exists(COVER_PATH):
@@ -5139,7 +5089,6 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                     d = json.loads(raw.decode())
                     stream_url = str(d.get("stream_url", "")).strip()
                     touch_port = int(d.get("touch_port", 17894))
-                    codec = str(d.get("codec", "mjpeg")).strip().lower()
                     audio = bool(d.get("audio", False))
                     audio_rate = int(d.get("audio_rate", 48000))
                     audio_channels = int(d.get("audio_channels", 2))
@@ -5156,7 +5105,6 @@ def start_http_server(mgr: XboxLinkManager) -> ThreadingHTTPServer:
                         stream_url,
                         touch_host,
                         touch_port,
-                        codec=codec,
                         audio=audio,
                         audio_rate=audio_rate,
                         audio_channels=audio_channels,

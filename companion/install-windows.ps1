@@ -10,7 +10,7 @@
 .PARAMETER DeckIP
     Optional Steam Deck IPv4 address or hostname (leave blank for automatic LAN discovery).
 .PARAMETER Port
-    Local MJPEG HTTP stream port (default: 17893).
+    Local H.264 HTTP stream port (default: 17893).
 .PARAMETER TouchPort
     Local UDP touch listener port (default: 17894).
 .PARAMETER DesktopShortcut
