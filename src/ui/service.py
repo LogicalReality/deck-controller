@@ -370,13 +370,14 @@ class XboxLinkManager:
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, bufsize=1,
             )
+            diag = {"sudo_denied": False, "stderr_done": threading.Event()}
             with self.lock:
                 self.proc = proc
             spawn_wpctl_guard()
             threading.Thread(
-                target=self._read_stdout, args=(proc, pair, target_address), daemon=True
+                target=self._read_stdout, args=(proc, pair, target_address, diag), daemon=True
             ).start()
-            threading.Thread(target=self._read_stderr, args=(proc,), daemon=True).start()
+            threading.Thread(target=self._read_stderr, args=(proc, diag), daemon=True).start()
 
     def connect_host(self, address: str):
         addr = (address or "").strip()
@@ -568,7 +569,8 @@ class XboxLinkManager:
         self._notify()
         log(f"Game cover updated: '{title}' accent={accent} ({len(raw)}B)")
 
-    def _read_stdout(self, proc: subprocess.Popen, pair_on_ready: bool, target_on_ready: str | None = None):
+    def _read_stdout(self, proc: subprocess.Popen, pair_on_ready: bool, target_on_ready: str | None = None,
+                     diag: dict | None = None):
         assert proc.stdout is not None
         action_sent = False
         for line in proc.stdout:
@@ -671,21 +673,40 @@ class XboxLinkManager:
                         self.state = "error"
                     self.backlight.restore()
                     self._notify()
-        proc.wait()
+        rc = proc.wait()
+        sudo_denied = False
+        if diag is not None:
+            diag["stderr_done"].wait(timeout=2)
+            sudo_denied = diag["sudo_denied"]
         with self.lock:
             if self.proc is proc:
                 self.proc = None
-                if self.enabled and self.state != "error":
+                if self.enabled and rc != 0 and sudo_denied:
+                    # The passwordless sudoers rule is gone (a SteamOS update drops
+                    # /etc changes it doesn't keep): say so instead of silently
+                    # flipping Controller mode back off.
+                    self.state = "error"
+                    self.error = "perms"
+                elif self.enabled and self.state != "error":
                     self.enabled = False
                     self.state = "off"
                 self.screen_off = False
+        if sudo_denied:
+            log("sdcd could not start: passwordless sudo rule missing. Re-run install.sh.")
+            self._stop_inhibit()
         self.backlight.restore()
         self._notify()
 
-    def _read_stderr(self, proc: subprocess.Popen):
+    def _read_stderr(self, proc: subprocess.Popen, diag: dict | None = None):
         assert proc.stderr is not None
-        for line in proc.stderr:
-            log("sdcd: " + line.rstrip())
+        try:
+            for line in proc.stderr:
+                if diag is not None and line.startswith("sudo:") and "password" in line:
+                    diag["sudo_denied"] = True
+                log("sdcd: " + line.rstrip())
+        finally:
+            if diag is not None:
+                diag["stderr_done"].set()
 
 
 # ---------------- Minimal Pure-Stdlib CEF CDP Client ----------------
@@ -829,14 +850,18 @@ I18N_JS = (
   function getStrings(st) {
     return I18N[getLang(st)] || I18N.en;
   }
+  function errText(st, s) {
+    if (st && st.error === "perms") return s.errPerms || I18N.en.errPerms;
+    return (st && st.error) || s.error;
+  }
 """
 )
 
 QUICKACCESS_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_QA_V9__) return "already";
+  if (window.__XBOX_LINK_QA_V10__) return "already";
   if (window.__xlQaCleanup) { try { window.__xlQaCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_QA_V9__ = true;
+  window.__XBOX_LINK_QA_V10__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-qa-style", "xbox-link-qa-style-v2", "xbox-link-qa-style-v3", "xbox-link-qa-style-v4"]) {
@@ -1308,7 +1333,7 @@ QUICKACCESS_JS = r"""
       else if (st.state === "choose_host") sub.textContent = s.chooseHost;
       else if (st.state === "pairing") sub.textContent = s.pairing;
       else if (st.state === "reconnecting") sub.textContent = s.connecting;
-      else if (st.state === "error") sub.textContent = st.error || s.error;
+      else if (st.state === "error") sub.textContent = errText(st, s);
       else sub.textContent = s.starting;
       sub.classList.add("show");
     }
@@ -1329,7 +1354,7 @@ QUICKACCESS_JS = r"""
     unmountNav();
     sec.remove();
     style.remove();
-    delete window.__XBOX_LINK_QA_V9__;
+    delete window.__XBOX_LINK_QA_V10__;
   };
   mountIntoQuickAccess();
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateQA(st)).catch(() => {});
@@ -1339,9 +1364,9 @@ QUICKACCESS_JS = r"""
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V15__) return "already";
+  if (window.__XBOX_LINK_BP_V16__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V15__ = true;
+  window.__XBOX_LINK_BP_V16__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -2141,6 +2166,11 @@ BIGPICTURE_JS = r"""
       pairPill.className = "xl-modal-pill active";
       modalPairBannerTxt.textContent = s.readyPair;
       modalPairBanner.classList.add("visible");
+    } else if (st.enabled && st.state === "error") {
+      pairPill.textContent = s.pairBtn;
+      pairPill.className = "xl-modal-pill";
+      modalPairBannerTxt.textContent = errText(st, s);
+      modalPairBanner.classList.add("visible");
     } else {
       pairPill.textContent = s.pairBtn;
       pairPill.className = "xl-modal-pill";
@@ -2491,7 +2521,7 @@ BIGPICTURE_JS = r"""
     else if (st.state === "connected") mainDesc.textContent = s.connected + " · " + (st.host || "Windows");
     else if (st.state === "choose_host") mainDesc.textContent = s.chooseHost;
     else if (st.state === "pairing") mainDesc.textContent = s.readyPair;
-    else if (st.state === "error") mainDesc.textContent = st.error || s.error;
+    else if (st.state === "error") mainDesc.textContent = errText(st, s);
     else mainDesc.textContent = s.connecting;
     tryMountBluetoothSettings();
     syncModal(st, s);
@@ -2586,7 +2616,7 @@ BIGPICTURE_JS = r"""
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V15__;
+    delete window.__XBOX_LINK_BP_V16__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
   return "installed_bp_v15";
