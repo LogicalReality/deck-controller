@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.es.md">Español</a> · <a href="#funciones">Funciones</a> · <a href="#instalación">Instalar</a> · <a href="#instalar-con-un-llm">Instalar con IA</a> · <a href="docs/preview.mp4">Video HD</a>
+  <a href="README.md">English</a> · <a href="README.es.md">Español</a> · <a href="#funciones">Funciones</a> · <a href="#instalación">Instalar</a> · <a href="#instalar-con-un-llm">Instalar con IA</a> · <a href="#desinstalación">Desinstalar</a> · <a href="#contribuir">Contribuir</a> · <a href="docs/preview.mp4">Video HD</a>
 </p>
 
 <p align="center">
@@ -95,7 +95,7 @@ cd deck-controller\windows
 powershell -ExecutionPolicy Bypass -File .\install-cover-sync.ps1
 ```
 
-<sub>Desinstalar del Steam Deck: <code>curl -fsSL https://raw.githubusercontent.com/yeguacelestial/deck-controller/main/uninstall.sh | bash</code></sub>
+<sub>Para quitarlo todo, consulta <a href="#desinstalación">Desinstalación</a>.</sub>
 
 <br />
 
@@ -112,6 +112,54 @@ Instala Deck Controller desde https://github.com/yeguacelestial/deck-controller 
 3. Pregúntame si también quiero las portadas de juegos de PC en la pantalla atenuada; si digo que sí, ejecuta `windows/install-cover-sync.ps1` en mi PC con Windows.
 4. Guíame para emparejar `Steam Deck Controller` en el Bluetooth de Windows y confirma que Modo control funcione.
 ```
+
+<br />
+
+## Desinstalación
+
+**Steam Deck** — entra a **Modo Escritorio**, abre **Konsole** y ejecuta:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yeguacelestial/deck-controller/main/uninstall.sh | bash
+```
+
+Apaga Modo control, regresa el Bluetooth y la energía del Steam Deck a la normalidad y borra todo lo que agregó el instalador:
+
+- El daemon en `/var/lib/deck-controller`
+- La regla de sudoers `/etc/sudoers.d/zz-deck-controller` y su entrada en la lista que SteamOS conserva al actualizarse (`/etc/atomic-update.conf.d/deck-controller.conf`)
+- El servicio de usuario `deck-controller.service`, la app de Modo Escritorio y su acceso directo (`~/.local/share/deck-controller`, `~/.local/bin/deck-controller`)
+
+Vuelve a **Gaming Mode** (o reinicia) y las opciones de Deck Controller desaparecen de Quick Settings y de Settings → Bluetooth.
+
+Dos cosas se quedan a propósito. Bórralas tú si quieres dejar el Deck completamente limpio:
+
+```bash
+# PCs vinculadas, ajustes y el log del servicio
+rm -rf ~/.config/deck-controller
+# Marca de depuración CEF local de Steam: solo si ninguna otra herramienta (como Decky Loader) la necesita
+rm -f ~/.steam/steam/.cef-enable-remote-debugging ~/.local/share/Steam/.cef-enable-remote-debugging
+```
+
+Si tu PC sigue apareciendo en **`STEAM` → Settings → Bluetooth**, selecciónala y elige **Olvidar**.
+
+<br />
+
+**Windows**
+
+1. Ve a **Configuración → Bluetooth y dispositivos → Dispositivos**, abre el menú `⋯` de `Steam Deck Controller` y elige **Quitar dispositivo**.
+2. Si instalaste las portadas de juegos de PC, ejecuta esto desde la carpeta `deck-controller\windows` que clonaste:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall-cover-sync.ps1
+```
+
+<sub>Detiene la tarea en segundo plano y borra <code>%LOCALAPPDATA%\DeckController</code> (configuración y log).</sub>
+
+<br />
+
+## Contribuir
+
+Los reportes de bugs, ideas y pull requests son bienvenidos, en español o en inglés. Lee [CONTRIBUTING.es.md](CONTRIBUTING.es.md) antes de abrir un issue o un pull request.
 
 <br />
 
