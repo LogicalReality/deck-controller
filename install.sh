@@ -10,7 +10,8 @@
 #     plus the fullscreen dimmed Always-On Display (battery ring + game hero cover)
 #   - Optional standalone GTK4 Desktop Mode app (~/.local/bin/deck-controller)
 #
-# Survives SteamOS updates (lives exclusively in /var, /etc, and /home).
+# Survives SteamOS updates: lives in /var and /home, and the one /etc file it needs
+# (the sudoers rule) is registered in SteamOS's atomic-update keep list.
 # ==============================================================================
 set -euo pipefail
 
@@ -22,6 +23,10 @@ USER_SHARE="${HOME}/.local/share/deck-controller"
 USER_BIN="${HOME}/.local/bin"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 SUDOERS_FILE="/etc/sudoers.d/zz-deck-controller"
+# SteamOS preserves only /etc files listed in /usr/lib/rauc/atomic-update-keep.conf
+# and /etc/atomic-update.conf.d/*.conf across atomic OS updates.
+ATOMIC_KEEP_DIR="/etc/atomic-update.conf.d"
+ATOMIC_KEEP_FILE="${ATOMIC_KEEP_DIR}/deck-controller.conf"
 DESKTOP_FILE="${HOME}/.local/share/applications/deck-controller.desktop"
 
 c_bold='\033[1m'
@@ -106,6 +111,13 @@ if sudo visudo -cf "${TMP_SUDO}" >/dev/null 2>&1; then
     sudo install -m 0440 -o root -g root "${TMP_SUDO}" "${SUDOERS_FILE}"
     rm -f "${TMP_SUDO}"
     ok "Sudoers rule validated and installed."
+    if [[ -d "${ATOMIC_KEEP_DIR}" || -f /usr/lib/rauc/atomic-update-keep.conf ]]; then
+        sudo mkdir -p "${ATOMIC_KEEP_DIR}"
+        printf '%s\n' "# Deck Controller: keep the passwordless sudoers rule across SteamOS updates" \
+            "${SUDOERS_FILE}" | sudo tee "${ATOMIC_KEEP_FILE}" >/dev/null
+        sudo chmod 644 "${ATOMIC_KEEP_FILE}"
+        ok "Sudoers rule registered to survive SteamOS updates (${ATOMIC_KEEP_FILE})."
+    fi
 else
     rm -f "${TMP_SUDO}"
     err "visudo validation failed; aborting."
