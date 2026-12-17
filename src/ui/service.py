@@ -524,6 +524,143 @@ class GamepadAudioReceiver:
         self._close_player()
 
 
+def read_volume() -> tuple[int, bool] | None:
+    """Read default PipeWire/PulseAudio sink volume percent (0..150) and mute state."""
+    if shutil.which("pactl"):
+        try:
+            rv = subprocess.run(
+                ["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
+                capture_output=True, text=True, timeout=1.5,
+            )
+            if rv.returncode == 0:
+                m = re.search(r"(\d+)%", rv.stdout)
+                if m:
+                    pct = max(0, min(150, int(m.group(1))))
+                    muted = False
+                    rm = subprocess.run(
+                        ["pactl", "get-sink-mute", "@DEFAULT_SINK@"],
+                        capture_output=True, text=True, timeout=1.5,
+                    )
+                    if rm.returncode == 0:
+                        muted = "yes" in rm.stdout.lower()
+                    return pct, muted
+        except Exception:
+            pass
+    if shutil.which("wpctl"):
+        try:
+            r = subprocess.run(
+                ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                capture_output=True, text=True, timeout=1.5,
+            )
+            if r.returncode == 0:
+                m = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", r.stdout)
+                if m:
+                    pct = max(0, min(150, int(round(float(m.group(1)) * 100.0))))
+                    muted = "MUTED" in r.stdout.upper()
+                    return pct, muted
+        except Exception:
+            pass
+    return None
+
+
+class VolumeWatcher:
+    """Watches SteamOS default sink volume changes only while GamePad streaming is active."""
+
+    def __init__(self, on_change):
+        self._on_change = on_change
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._sub_proc: subprocess.Popen | None = None
+        self._last: tuple[int, bool] | None = None
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_ev.clear()
+            self._last = read_volume()
+            self._thread = threading.Thread(
+                target=self._run, daemon=True, name="volume-osd-watch"
+            )
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._stop_ev.set()
+            proc = self._sub_proc
+            self._sub_proc = None
+            th = self._thread
+            self._thread = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=1.5)
+
+    def _check_and_emit(self):
+        cur = read_volume()
+        if cur is None:
+            return
+        if self._last is None:
+            self._last = cur
+            return
+        if cur != self._last:
+            self._last = cur
+            try:
+                self._on_change(cur[0], cur[1])
+            except Exception:
+                pass
+
+    def _run(self):
+        if shutil.which("pactl"):
+            while not self._stop_ev.is_set():
+                proc = None
+                try:
+                    proc = subprocess.Popen(
+                        ["pactl", "subscribe"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        bufsize=1,
+                    )
+                    with self._lock:
+                        if self._stop_ev.is_set():
+                            proc.terminate()
+                            return
+                        self._sub_proc = proc
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        if self._stop_ev.is_set():
+                            break
+                        if " on sink " in line or " on server " in line:
+                            self._check_and_emit()
+                except Exception:
+                    pass
+                finally:
+                    with self._lock:
+                        if self._sub_proc is proc:
+                            self._sub_proc = None
+                    if proc is not None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                if not self._stop_ev.is_set():
+                    self._stop_ev.wait(1.0)
+            return
+
+        # Fallback polling only when pactl is unavailable
+        while not self._stop_ev.wait(0.35):
+            self._check_and_emit()
+
+
 class XboxLinkManager:
     def __init__(self):
         self.lock = threading.Lock()
@@ -562,6 +699,10 @@ class XboxLinkManager:
         self.gamepad_last_seen = 0.0
         self.brightness_pct = -1
         self.brightness_ver = 0
+        self.volume_pct = -1
+        self.volume_muted = False
+        self.volume_ver = 0
+        self.vol_watcher = VolumeWatcher(self._on_volume_change)
         self._touch_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._running_profile = DEFAULT_PROFILE
         self._running_xbox_mouse = True
@@ -716,6 +857,9 @@ class XboxLinkManager:
                 "gamepad_stream_ver": self.gamepad_stream_ver,
                 "brightness_pct": self.brightness_pct,
                 "brightness_ver": self.brightness_ver,
+                "volume_pct": self.volume_pct,
+                "volume_muted": self.volume_muted,
+                "volume_ver": self.volume_ver,
                 "lang": detect_steam_lang(),
             }
 
@@ -978,6 +1122,7 @@ class XboxLinkManager:
                 self.stream_view = "stream"
                 self.error = ""
             self.audio_rx.stop()
+            self.vol_watcher.stop()
             self.backlight.restore()
             self._notify()
             need_restore = True
@@ -1092,21 +1237,33 @@ class XboxLinkManager:
                 self.backlight.dim(full_off=not bool(val))
         self._notify()
 
+    def _on_volume_change(self, pct: int, muted: bool):
+        with self.lock:
+            self.volume_pct = max(0, min(150, int(pct)))
+            self.volume_muted = bool(muted)
+            self.volume_ver += 1
+        self._notify()
+
     def _sync_audio_rx(self):
         with self.lock:
-            want = (
+            want_audio = (
                 self.enabled
                 and self.state == "connected"
                 and self.gamepad_active
                 and self.gamepad_audio_requested
             )
+            want_vol_osd = self.enabled and self.gamepad_active
             host = self.gamepad_touch_host
             rate = self.gamepad_audio_rate
             channels = self.gamepad_audio_channels
-        if want:
+        if want_audio:
             self.audio_rx.start(allowed_host=host, rate=rate, channels=channels)
         else:
             self.audio_rx.stop()
+        if want_vol_osd:
+            self.vol_watcher.start()
+        else:
+            self.vol_watcher.stop()
 
     def set_gamepad_stream(
         self,
@@ -1172,6 +1329,7 @@ class XboxLinkManager:
                     full_off = not bool(self.cfg.get("aod_battery", True))
                     self.backlight.dim(full_off=full_off)
         self.audio_rx.stop()
+        self.vol_watcher.stop()
         if changed:
             self._notify()
             log("GamePad stream cleared.")
@@ -1480,6 +1638,7 @@ class XboxLinkManager:
                                 self.gamepad_audio_requested = False
                                 self.gamepad_last_seen = 0.0
                     self.audio_rx.stop()
+                    self.vol_watcher.stop()
                     self.backlight.restore()
                     self._notify()
                     threading.Thread(target=self.stop, daemon=True).start()
@@ -2314,9 +2473,9 @@ QUICKACCESS_JS = r"""
 
 BIGPICTURE_JS = r"""
 (() => {
-  if (window.__XBOX_LINK_BP_V32__) return "already";
+  if (window.__XBOX_LINK_BP_V33__) return "already";
   if (window.__xlBpCleanup) { try { window.__xlBpCleanup(); } catch (e) {} }
-  window.__XBOX_LINK_BP_V32__ = true;
+  window.__XBOX_LINK_BP_V33__ = true;
   const API = "http://127.0.0.1:17892";
 """ + I18N_JS + r"""
   for (const sid of ["xbox-link-bp-style", "xbox-link-bp-style-v2", "xbox-link-bp-style-v3", "xbox-link-bp-style-v4"]) {
@@ -3102,15 +3261,28 @@ BIGPICTURE_JS = r"""
   const gpOsd = document.createElement("div");
   gpOsd.id = "xl-gp-osd-v17";
   gpOsd.innerHTML = `
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <svg id="xl-gp-osd-ico-bri" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <circle cx="12" cy="12" r="4"></circle>
       <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+    </svg>
+    <svg id="xl-gp-osd-ico-vol" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+    </svg>
+    <svg id="xl-gp-osd-ico-mute" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+      <line x1="22" y1="9" x2="16" y2="15"></line>
+      <line x1="16" y1="9" x2="22" y2="15"></line>
     </svg>
     <div id="xl-gp-osd-track-v17"><div id="xl-gp-osd-fill-v17"></div></div>
     <span id="xl-gp-osd-txt-v17">50%</span>
   `;
   const gpCanvas = gpOverlay.querySelector("#xl-gp-canvas-v21");
   const gpVideo = gpOverlay.querySelector("#xl-gp-h264-v18");
+  const gpOsdIcoBri = gpOsd.querySelector("#xl-gp-osd-ico-bri");
+  const gpOsdIcoVol = gpOsd.querySelector("#xl-gp-osd-ico-vol");
+  const gpOsdIcoMute = gpOsd.querySelector("#xl-gp-osd-ico-mute");
   const gpOsdFill = gpOsd.querySelector("#xl-gp-osd-fill-v17");
   const gpOsdTxt = gpOsd.querySelector("#xl-gp-osd-txt-v17");
   let gpVisible = false;
@@ -3120,6 +3292,7 @@ BIGPICTURE_JS = r"""
   let gpRetryTimer = null;
   let gpOsdTimer = null;
   let gpLastBriVer = -1;
+  let gpLastVolVer = -1;
   let gpActivePointerId = null;
   let gpLastMoveTs = 0;
   let gpMoveInFlight = false;
@@ -3130,9 +3303,16 @@ BIGPICTURE_JS = r"""
   let gpMseRunId = 0;
   window.__xlGpStats = { mode: "none", codec: "", frames: 0, queue: 0 };
 
-  function showGpBrightnessOsd(pct) {
-    const p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-    gpOsdFill.style.width = p + "%";
+  function showGpOsd(kind, pct, muted) {
+    const isVol = kind === "vol";
+    const maxPct = isVol ? 150 : 100;
+    const p = Math.max(0, Math.min(maxPct, Math.round(Number(pct) || 0)));
+    const isMuted = isVol && (!!muted || p === 0);
+    gpOsdIcoBri.style.display = isVol ? "none" : "";
+    gpOsdIcoVol.style.display = (isVol && !isMuted) ? "" : "none";
+    gpOsdIcoMute.style.display = isMuted ? "" : "none";
+    gpOsdFill.style.width = Math.min(100, p) + "%";
+    gpOsdFill.style.background = isMuted ? "rgba(255, 255, 255, 0.34)" : "#1a9fff";
     gpOsdTxt.textContent = p + "%";
     gpOsd.classList.add("visible");
     if (gpOsdTimer) clearTimeout(gpOsdTimer);
@@ -4616,17 +4796,24 @@ BIGPICTURE_JS = r"""
 
     // 2. Update Fullscreen Wii U GamePad Overlay & Dimmed AOD Overlay
     const briVer = Number(st.brightness_ver || 0);
+    const volVer = Number(st.volume_ver || 0);
     if (gpLastBriVer === -1) gpLastBriVer = briVer;
+    if (gpLastVolVer === -1) gpLastVolVer = volVer;
     const gpStreaming = on && !!st.gamepad_active;
     const gpRingMode = gpStreaming && !!st.screen_off && !st.modal_open && st.stream_view === "ring";
     const showGamepad = gpStreaming && !!st.screen_off && !st.modal_open && !gpRingMode;
     if (gpStreaming) {
       if (briVer > 0 && briVer !== gpLastBriVer) {
         gpLastBriVer = briVer;
-        showGpBrightnessOsd(st.brightness_pct);
+        showGpOsd("bri", st.brightness_pct, false);
+      }
+      if (volVer > 0 && volVer !== gpLastVolVer) {
+        gpLastVolVer = volVer;
+        showGpOsd("vol", st.volume_pct, !!st.volume_muted);
       }
     } else {
       gpLastBriVer = briVer;
+      gpLastVolVer = volVer;
       if (gpOsdTimer) {
         clearTimeout(gpOsdTimer);
         gpOsdTimer = null;
@@ -4781,10 +4968,10 @@ BIGPICTURE_JS = r"""
     overlay.remove();
     btSec.remove();
     style.remove();
-    delete window.__XBOX_LINK_BP_V32__;
+    delete window.__XBOX_LINK_BP_V33__;
   };
   fetch(API + "/state").then(r => r.json()).then(st => window.__xlUpdateBP(st)).catch(() => {});
-  return "installed_bp_v32";
+  return "installed_bp_v33";
 })()
 """
 
