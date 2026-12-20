@@ -146,14 +146,15 @@ def discover_steam_deck(explicit_ip: str | None = None) -> str:
         print(f"[OK] Found Steam Deck via saved config: {saved}")
         return saved
 
-    try:
-        mdns_ip = socket.gethostbyname("steamdeck.local")
-        if mdns_ip and ping_deck(mdns_ip, timeout=0.9):
-            print(f"[OK] Found Steam Deck via steamdeck.local: {mdns_ip}")
-            save_deck_ip(mdns_ip)
-            return mdns_ip
-    except OSError:
-        pass
+    for hostname in ("steamdeck.local", "steamdeck"):
+        try:
+            host_ip = socket.gethostbyname(hostname)
+            if host_ip and ping_deck(host_ip, timeout=0.9):
+                print(f"[OK] Found Steam Deck via {hostname}: {host_ip}")
+                save_deck_ip(host_ip)
+                return host_ip
+        except OSError:
+            pass
 
     print("[*] Scanning local LAN for Steam Deck (:17892/ping)...")
     subnets: list[ipaddress.IPv4Network] = []
