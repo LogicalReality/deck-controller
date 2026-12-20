@@ -144,14 +144,31 @@ def _clamp_i8(v: int) -> int:
     return max(-127, min(127, v))
 
 
+# Trackpad mouse tuning (Steam Deck capacitive pads report ~2000 units/mm at 250 Hz)
+MOUSE_TOUCH_SETTLE_S = 0.020   # Ignore centroid shift as finger lands/flattens
+MOUSE_CLICK_FREEZE_S = 0.055   # Dampen cursor jitter while pressing/releasing click
+MOUSE_REST_BREAK_DIST = 140.0  # ~0.07 mm hysteresis to unlock from resting thumb
+MOUSE_JITTER_FLOOR = 24.0      # Micro-noise deadzone during slow movement
+MOUSE_REST_REARM_S = 0.060     # Re-lock resting anchor after 60 ms of stillness
+MOUSE_BASE_GAIN = 1.0 / 135.0  # Calmer base sensitivity with zero dropped frames (~15 px/mm slow, accel for fast sweeps)
+MOUSE_ACCEL_MAX = 1.65
+MOUSE_ACCEL_DIV = 850.0
+SCROLL_JITTER_FLOOR = 55.0     # Ignore resting left-thumb micro-tremor
+
+
 class XboxEncoder(Encoder):
     def __init__(self, mouse_enabled: bool = True):
         self.mouse_enabled = bool(mouse_enabled)
         self.prev_guide = False
         # Right trackpad -> Mouse cursor
         self.r_was_touch = False
-        self.r_prev_x = 0
-        self.r_prev_y = 0
+        self.r_touch_until = 0.0
+        self.r_moving = False
+        self.r_anchor_x = 0.0
+        self.r_anchor_y = 0.0
+        self.r_filt_x = 0.0
+        self.r_filt_y = 0.0
+        self.r_quiet_since = 0.0
         self.r_acc_x = 0.0
         self.r_acc_y = 0.0
         self.r_click_freeze_until = 0.0
@@ -170,6 +187,7 @@ class XboxEncoder(Encoder):
             self.mouse_enabled = bool(options["xbox_mouse"])
             if not self.mouse_enabled:
                 self.r_was_touch = False
+                self.r_moving = False
                 self.l_was_touch = False
                 self.r_acc_x = self.r_acc_y = 0.0
                 self.l_acc_v = self.l_acc_h = 0.0
@@ -225,60 +243,88 @@ class XboxEncoder(Encoder):
         btn_changed = mouse_btns != self.prev_mouse_btns
         if btn_changed:
             # Briefly dampen cursor jitter while finger presses down or releases click
-            self.r_click_freeze_until = now + 0.045
+            self.r_click_freeze_until = now + MOUSE_CLICK_FREEZE_S
             self.prev_mouse_btns = mouse_btns
 
-        # 3) Right trackpad -> Smooth relative mouse cursor
-        dx = 0
-        dy = 0
+        # 3) Right trackpad -> Smooth relative mouse cursor with resting hysteresis + adaptive EMA
         if d.rpad_touch:
-            if self.r_was_touch and now >= self.r_click_freeze_until:
-                raw_dx = d.rpad_x - self.r_prev_x
-                raw_dy = -(d.rpad_y - self.r_prev_y)  # Deck Y is up, mouse Y is down
-                # Ignore jump glitches on initial palm/edge noise
-                if abs(raw_dx) < 12000 and abs(raw_dy) < 12000:
-                    speed = math.hypot(raw_dx, raw_dy)
-                    # Gentle natural acceleration: fine precision when slow, effortless sweep when fast
-                    gain = (1.0 / 56.0) * (1.0 + min(1.8, speed / 900.0))
-                    self.r_acc_x += raw_dx * gain
-                    self.r_acc_y += raw_dy * gain
-                    dx = _clamp_i8(int(self.r_acc_x))
-                    dy = _clamp_i8(int(self.r_acc_y))
-                    self.r_acc_x -= dx
-                    self.r_acc_y -= dy
+            rx_raw = float(d.rpad_x)
+            ry_raw = float(d.rpad_y)
+            if not self.r_was_touch:
+                self.r_was_touch = True
+                self.r_moving = False
+                self.r_touch_until = now + MOUSE_TOUCH_SETTLE_S
+                self.r_anchor_x = self.r_filt_x = rx_raw
+                self.r_anchor_y = self.r_filt_y = ry_raw
+                self.r_quiet_since = 0.0
+                self.r_acc_x = self.r_acc_y = 0.0
+            elif now < self.r_touch_until or now < self.r_click_freeze_until:
+                # Re-anchor quietly during touch-down settle or click press/release
+                self.r_anchor_x = self.r_filt_x = rx_raw
+                self.r_anchor_y = self.r_filt_y = ry_raw
+                self.r_moving = False
+                self.r_quiet_since = 0.0
+                self.r_acc_x = self.r_acc_y = 0.0
             else:
-                self.r_acc_x = 0.0
-                self.r_acc_y = 0.0
-            self.r_prev_x = d.rpad_x
-            self.r_prev_y = d.rpad_y
-            self.r_was_touch = True
+                jump_x = abs(rx_raw - self.r_filt_x)
+                jump_y = abs(ry_raw - self.r_filt_y)
+                if jump_x < 12000.0 and jump_y < 12000.0:
+                    if not self.r_moving:
+                        if math.hypot(rx_raw - self.r_anchor_x, ry_raw - self.r_anchor_y) >= MOUSE_REST_BREAK_DIST:
+                            self.r_moving = True
+                            self.r_quiet_since = 0.0
+                            # Start smoothly from current position so breaking hysteresis doesn't jump
+                            self.r_filt_x = rx_raw
+                            self.r_filt_y = ry_raw
+                            self.r_acc_x = self.r_acc_y = 0.0
+                    else:
+                        raw_dist = math.hypot(rx_raw - self.r_filt_x, ry_raw - self.r_filt_y)
+                        # Adaptive EMA: smooth micro-tremor at low speed, 1:1 zero-lag on fast flicks
+                        alpha = min(1.0, 0.22 + raw_dist / 450.0)
+                        new_x = self.r_filt_x + alpha * (rx_raw - self.r_filt_x)
+                        new_y = self.r_filt_y + alpha * (ry_raw - self.r_filt_y)
+                        fdx = new_x - self.r_filt_x
+                        fdy = -(new_y - self.r_filt_y)  # Deck Y is up, mouse Y is down
+                        self.r_filt_x = new_x
+                        self.r_filt_y = new_y
+                        fspeed = math.hypot(fdx, fdy)
+                        if fspeed <= MOUSE_JITTER_FLOOR:
+                            if self.r_quiet_since == 0.0:
+                                self.r_quiet_since = now
+                            elif (now - self.r_quiet_since) >= MOUSE_REST_REARM_S:
+                                self.r_moving = False
+                                self.r_anchor_x = self.r_filt_x
+                                self.r_anchor_y = self.r_filt_y
+                                self.r_acc_x = self.r_acc_y = 0.0
+                        else:
+                            self.r_quiet_since = 0.0
+                            scale = (fspeed - MOUSE_JITTER_FLOOR * 0.5) / fspeed
+                            gain = MOUSE_BASE_GAIN * (1.0 + min(MOUSE_ACCEL_MAX, fspeed / MOUSE_ACCEL_DIV))
+                            self.r_acc_x += fdx * scale * gain
+                            self.r_acc_y += fdy * scale * gain
+                else:
+                    self.r_anchor_x = self.r_filt_x = rx_raw
+                    self.r_anchor_y = self.r_filt_y = ry_raw
+                    self.r_moving = False
+                    self.r_acc_x = self.r_acc_y = 0.0
         else:
             self.r_was_touch = False
+            self.r_moving = False
+            self.r_quiet_since = 0.0
             self.r_acc_x = 0.0
             self.r_acc_y = 0.0
 
         # 4) Left trackpad -> Vertical & horizontal scroll wheel (with subtle tactile notch haptics)
-        wheel = 0
-        hwheel = 0
         if d.lpad_touch and not d.lpad_click:
             if self.l_was_touch:
                 raw_lx = d.lpad_x - self.l_prev_x
                 raw_ly = d.lpad_y - self.l_prev_y
-                if abs(raw_lx) < 12000 and abs(raw_ly) < 12000:
+                if abs(raw_lx) < 12000 and abs(raw_ly) < 12000 and math.hypot(raw_lx, raw_ly) >= SCROLL_JITTER_FLOOR:
                     # Dominant axis lock so vertical scrolling stays crisp
                     if abs(raw_ly) >= abs(raw_lx):
                         self.l_acc_v += raw_ly / 2600.0
-                        wheel = _clamp_i8(int(self.l_acc_v))
-                        self.l_acc_v -= wheel
                     else:
                         self.l_acc_h += raw_lx / 3200.0
-                        hwheel = _clamp_i8(int(self.l_acc_h))
-                        self.l_acc_h -= hwheel
-                    if wheel or hwheel:
-                        try:
-                            deck.haptic(haptic_pulse_cmd(1, 350, 0, 1))
-                        except OSError:
-                            pass
             self.l_prev_x = d.lpad_x
             self.l_prev_y = d.lpad_y
             self.l_was_touch = True
@@ -287,10 +333,25 @@ class XboxEncoder(Encoder):
             self.l_acc_v = 0.0
             self.l_acc_h = 0.0
 
-        # Send Report 0x05 immediately on click or movement (~83Hz throttle for smooth BT flow)
-        if btn_changed or ((dx or dy or wheel or hwheel) and (now - self.last_mouse_send >= 0.012)):
-            self.last_mouse_send = now
-            link.send_extra(struct.pack("<BBbbbb", 0x05, mouse_btns, dx, dy, wheel, hwheel))
+        # Send Report 0x05 immediately on click or at ~83 Hz without dropping accumulated motion
+        due = btn_changed or (now - self.last_mouse_send >= 0.012)
+        if due:
+            dx = _clamp_i8(int(self.r_acc_x))
+            dy = _clamp_i8(int(self.r_acc_y))
+            wheel = _clamp_i8(int(self.l_acc_v))
+            hwheel = _clamp_i8(int(self.l_acc_h))
+            if btn_changed or dx or dy or wheel or hwheel:
+                self.r_acc_x -= dx
+                self.r_acc_y -= dy
+                self.l_acc_v -= wheel
+                self.l_acc_h -= hwheel
+                self.last_mouse_send = now
+                link.send_extra(struct.pack("<BBbbbb", 0x05, mouse_btns, dx, dy, wheel, hwheel))
+                if wheel or hwheel:
+                    try:
+                        deck.haptic(haptic_pulse_cmd(1, 350, 0, 1))
+                    except OSError:
+                        pass
 
 
 class Xbox(Profile):
